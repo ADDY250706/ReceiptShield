@@ -1,0 +1,27 @@
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.env
+
+# Local databases
+*.db
+*.sqlite
+*.sqlite3
+
+# Uploaded receipts
+storage/originals/*
+storage/processed/*
+!storage/originals/.gitkeep
+!storage/processed/.gitkeep
+
+# Frontend dependencies and builds
+node_modules/
+dist/
+
+# Editor and OS
+.vscode/
+.DS_Store
+Thumbs.db
