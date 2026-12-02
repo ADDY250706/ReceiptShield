@@ -1,0 +1,158 @@
+{
+  "merchant": "Deccan Spice",
+  "receipt_number": "80110",
+  "date": "2019-07-26",
+  "time": "10:56:49",
+  "subtotal": 35.95,
+  "discount": -8.99,
+  "tax_rate": null,
+  "tax": 2.98,
+  "additional_charges": 8.09,
+  "total": 47.02,
+  "payment_method": null,
+  "items": [
+    {
+      "description": "Dal Fry",
+      "quantity": 1.0,
+      "unit_price": 10.99,
+      "total_price": 10.99
+    },
+    {
+      "description": "Paneer Butter Masala",
+      "quantity": 1.0,
+      "unit_price": 12.99,
+      "total_price": 12.99
+    },
+    {
+      "description": "rice",
+      "quantity": 2.0,
+      "unit_price": 1.99,
+      "total_price": 3.98
+    },
+    {
+      "description": "Deccan Special Biryani",
+      "quantity": 1.0,
+      "unit_price": 14.99,
+      "total_price": 14.99
+    },
+    {
+      "description": "rice",
+      "quantity": 1.0,
+      "unit_price": 1.99,
+      "total_price": 1.99
+    },
+    {
+      "description": "Online Offer",
+      "quantity": 1.0,
+      "unit_price": -8.99,
+      "total_price": -8.99
+    }
+  ],
+  "confidence": {
+    "merchant": 0.99,
+    "receipt_number": 0.99,
+    "date": 0.99,
+    "time": 0.99,
+    "subtotal": 0.99,
+    "discount": 0.99,
+    "tax": 0.99,
+    "additional_charges": 0.99,
+    "total": 0.99
+  },
+  "uncertain_fields": [],
+  "parser_metadata": {
+    "status": "STRUCTURALLY_VALID",
+    "validation_scope": "structural_only",
+    "missing_required_fields": [],
+    "warnings": []
+  },
+  "tampering_analysis": {
+    "status": "REVIEW_RECOMMENDED",
+    "indicator_level": "MODERATE_CONFIDENCE_INDICATOR",
+    "composite_anomaly_score": 0.06,
+    "indicators": {
+      "ela_compression": {
+        "score": 0.0,
+        "explanation": "JPEG compression error levels appear uniform across the receipt."
+      },
+      "noise_consistency": {
+        "score": 0.14,
+        "explanation": "Detected 17 region(s) where local surface grain or edge sharpness differs significantly from surrounding receipt paper."
+      },
+      "copy_move": {
+        "score": 0.0,
+        "explanation": "No duplicated or cloned visual patches detected across separated areas."
+      }
+    },
+    "suspicious_regions": [
+      {
+        "indicator": "UNIFORM_SMOOTH_PATCH",
+        "bbox": [
+          434,
+          83,
+          62,
+          83
+        ],
+        "severity": 0.29,
+        "explanation": "Region lacks natural paper/camera grain compared to surrounding receipt; possible digital whiteout or solid-color overlay."
+      },
+      {
+        "indicator": "UNIFORM_SMOOTH_PATCH",
+        "bbox": [
+          496,
+          332,
+          62,
+          83
+        ],
+        "severity": 0.29,
+        "explanation": "Region lacks natural paper/camera grain compared to surrounding receipt; possible digital whiteout or solid-color overlay."
+      },
+      {
+        "indicator": "UNIFORM_SMOOTH_PATCH",
+        "bbox": [
+          434,
+          913,
+          62,
+          87
+        ],
+        "severity": 0.29,
+        "explanation": "Region lacks natural paper/camera grain compared to surrounding receipt; possible digital whiteout or solid-color overlay."
+      },
+      {
+        "indicator": "UNIFORM_SMOOTH_PATCH",
+        "bbox": [
+          496,
+          913,
+          62,
+          87
+        ],
+        "severity": 0.29,
+        "explanation": "Region lacks natural paper/camera grain compared to surrounding receipt; possible digital whiteout or solid-color overlay."
+      },
+      {
+        "indicator": "UNIFORM_SMOOTH_PATCH",
+        "bbox": [
+          124,
+          0,
+          62,
+          83
+        ],
+        "severity": 0.28,
+        "explanation": "Region lacks natural paper/camera grain compared to surrounding receipt; possible digital whiteout or solid-color overlay."
+      },
+      {
+        "indicator": "UNIFORM_SMOOTH_PATCH",
+        "bbox": [
+          496,
+          83,
+          62,
+          83
+        ],
+        "severity": 0.28,
+        "explanation": "Region lacks natural paper/camera grain compared to surrounding receipt; possible digital whiteout or solid-color overlay."
+      }
+    ],
+    "warnings": [],
+    "disclaimer": "Experimental visual forensic indicators only; composite score is not a probability of fraud. Combine with independent backend financial verification."
+  }
+}
