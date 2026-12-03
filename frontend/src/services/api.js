@@ -19,10 +19,11 @@ export function clearReceiptCache() {
 }
 
 export class ApiError extends Error {
-  constructor(code, message) {
+  constructor(code, message, status = null) {
     super(message);
     this.name = 'ApiError';
     this.code = code;
+    this.status = status;
   }
 }
 
@@ -112,18 +113,20 @@ function handleHttpError(status, payload) {
     if (unauthorizedHandler) {
       unauthorizedHandler();
     }
-    return new ApiError('UNAUTHORIZED', 'Your session has expired. Please log in again.');
+    return new ApiError('UNAUTHORIZED', 'Your session has expired. Please log in again.', status);
   }
   if (status === 415) {
     return new ApiError(
       'UNSUPPORTED_TYPE',
-      'Unsupported file type. Please upload a JPG, PNG, or PDF receipt.'
+      'Unsupported file type. Please upload a JPG, PNG, or PDF receipt.',
+      status
     );
   }
   if (status === 413) {
     return new ApiError(
       'FILE_TOO_LARGE',
-      `File is too large. Maximum supported size is ${MAX_FILE_MB} MB.`
+      `File is too large. Maximum supported size is ${MAX_FILE_MB} MB.`,
+      status
     );
   }
   if (status === 400 || status === 422) {
@@ -132,22 +135,25 @@ function handleHttpError(status, payload) {
       sanitizeErrorMessage(
         payload?.detail,
         'We could not read this file. It may be empty or corrupted.'
-      )
+      ),
+      status
     );
   }
   if (status === 404) {
-    return new ApiError('NOT_FOUND', 'We could not find that receipt.');
+    return new ApiError('NOT_FOUND', 'We could not find that resource.', status);
   }
   if (status === 429) {
     return new ApiError(
       'RATE_LIMITED',
-      'Too many requests. Please wait a moment and try again.'
+      'Too many requests. Please wait a moment and try again.',
+      status
     );
   }
   if (status === 502 || status === 503 || status === 504) {
     return new ApiError(
       'SERVICE_UNAVAILABLE',
-      'Verification service is temporarily unavailable. Please try again shortly.'
+      'Verification service is temporarily unavailable. Please try again shortly.',
+      status
     );
   }
   return new ApiError(
@@ -155,7 +161,8 @@ function handleHttpError(status, payload) {
     sanitizeErrorMessage(
       payload?.detail,
       'We could not complete your request right now. Please try again.'
-    )
+    ),
+    status
   );
 }
 
@@ -309,4 +316,28 @@ export async function downloadAuditReport(id) {
   } finally {
     URL.revokeObjectURL(objectUrl);
   }
+}
+
+export async function getUserProfile() {
+  const response = await authorizedFetch('/api/profile', { method: 'GET' });
+  const payload = await response.json().catch(() => null);
+  if (!response.ok) {
+    throw handleHttpError(response.status, payload);
+  }
+  return payload;
+}
+
+export async function updateUserProfile(profileData) {
+  const response = await authorizedFetch('/api/profile', {
+    method: 'PUT',
+    headers: {
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify(profileData),
+  });
+  const payload = await response.json().catch(() => null);
+  if (!response.ok) {
+    throw handleHttpError(response.status, payload);
+  }
+  return payload;
 }

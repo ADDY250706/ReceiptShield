@@ -15,6 +15,7 @@ export function LogoMark({ className = 'h-5 w-5', useGradient = true }) {
         <defs>
           <linearGradient id={gradId} x1="0" y1="0" x2="32" y2="0" gradientUnits="userSpaceOnUse">
             <stop offset="0%" stopColor="var(--grad-start)" />
+            <stop offset="50%" stopColor="var(--grad-mid)" />
             <stop offset="100%" stopColor="var(--grad-end)" />
           </linearGradient>
         </defs>

@@ -1,6 +1,17 @@
 import { useState } from 'react';
 import { Link, useLocation, useNavigate } from 'react-router-dom';
-import { FileText, LogOut, Menu, Plus, Upload, X } from 'lucide-react';
+import {
+  BarChart3,
+  FileText,
+  Flag,
+  LayoutDashboard,
+  LogOut,
+  Menu,
+  Plus,
+  Settings,
+  Upload,
+  X,
+} from 'lucide-react';
 import Logo from './Logo';
 import ThemeToggle from './ThemeToggle';
 import UserMenu from './UserMenu';
@@ -20,18 +31,26 @@ export default function AppShell({
   const { user, logout } = useAuth();
   const [drawerOpen, setDrawerOpen] = useState(false);
 
+  const isDashboard = location.pathname === '/dashboard';
   const isUpload = location.pathname === '/upload';
   const isReceipts = location.pathname.startsWith('/receipts');
+  const isFlagged = location.pathname === '/flagged';
+  const isReports = location.pathname === '/reports';
+  const isSettings = location.pathname === '/settings';
 
   const navItems = [
+    { to: '/dashboard', label: 'Dashboard', icon: LayoutDashboard, active: isDashboard },
     { to: '/upload', label: 'Upload', icon: Upload, active: isUpload },
     { to: '/receipts', label: 'Receipts', icon: FileText, active: isReceipts },
+    { to: '/flagged', label: 'Flagged', icon: Flag, active: isFlagged },
+    { to: '/reports', label: 'Reports', icon: BarChart3, active: isReports },
+    { to: '/settings', label: 'Settings', icon: Settings, active: isSettings },
   ];
 
   async function handleMobileLogout() {
     setDrawerOpen(false);
     await logout();
-    navigate('/login');
+    navigate('/');
   }
 
   return (

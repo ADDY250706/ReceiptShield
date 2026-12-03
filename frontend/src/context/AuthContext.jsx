@@ -9,6 +9,8 @@ import {
   signInWithPopup,
   signInWithRedirect,
   signOut,
+  updateProfile,
+  verifyBeforeUpdateEmail,
 } from 'firebase/auth';
 import { auth, googleProvider, isFirebaseConfigured } from '../services/firebase';
 import { clearReceiptCache, registerUnauthorizedHandler } from '../services/api';
@@ -41,13 +43,18 @@ export function mapFirebaseAuthError(error) {
       return 'Too many attempts. Please wait a moment and try again.';
     case 'auth/user-disabled':
       return 'This account has been disabled.';
+    case 'auth/requires-recent-login':
+      return 'For your security, please sign out and log back in before changing your email.';
+    case 'auth/operation-not-allowed':
+      return 'This email update method requires email verification first.';
     default:
-      return 'Unable to sign in right now. Please try again.';
+      return 'Unable to complete that request right now. Please try again.';
   }
 }
 
 export function AuthProvider({ children }) {
   const [user, setUser] = useState(null);
+  const [, setProfileRevision] = useState(0);
   const [initializing, setInitializing] = useState(isFirebaseConfigured);
   const [authNotice, setAuthNotice] = useState('');
   const idleTimerRef = useRef(null);
@@ -142,7 +149,7 @@ export function AuthProvider({ children }) {
     }
   }, []);
 
-  const signUpWithEmail = useCallback(async (email, password) => {
+  const signUpWithEmail = useCallback(async (email, password, displayName = '') => {
     if (!auth) {
       throw new Error('Authentication is not configured.');
     }
@@ -150,6 +157,11 @@ export function AuthProvider({ children }) {
     try {
       const cred = await createUserWithEmailAndPassword(auth, email.trim(), password);
       if (cred.user) {
+        const trimmedName = typeof displayName === 'string' ? displayName.trim() : '';
+        if (trimmedName) {
+          await updateProfile(cred.user, { displayName: trimmedName }).catch(() => {});
+          setProfileRevision((prev) => prev + 1);
+        }
         await sendEmailVerification(cred.user).catch(() => {});
       }
       return cred.user;
@@ -169,6 +181,45 @@ export function AuthProvider({ children }) {
     }
   }, []);
 
+  const updateUserProfileInfo = useCallback(async ({ displayName, photoURL }) => {
+    if (!auth?.currentUser) {
+      throw new Error('Please sign in to update your profile.');
+    }
+    try {
+      await updateProfile(auth.currentUser, {
+        ...(displayName !== undefined ? { displayName: displayName.trim() } : {}),
+        ...(photoURL !== undefined ? { photoURL: photoURL.trim() || null } : {}),
+      });
+      await auth.currentUser.reload().catch(() => {});
+      setProfileRevision((prev) => prev + 1);
+      return auth.currentUser;
+    } catch (err) {
+      throw new Error(mapFirebaseAuthError(err));
+    }
+  }, []);
+
+  const changeUserEmail = useCallback(async (newEmail) => {
+    if (!auth?.currentUser) {
+      throw new Error('Please sign in to update your email.');
+    }
+    try {
+      await verifyBeforeUpdateEmail(auth.currentUser, newEmail.trim());
+    } catch (err) {
+      throw new Error(mapFirebaseAuthError(err));
+    }
+  }, []);
+
+  const resendVerificationEmail = useCallback(async () => {
+    if (!auth?.currentUser) {
+      throw new Error('Please sign in to send a verification email.');
+    }
+    try {
+      await sendEmailVerification(auth.currentUser);
+    } catch (err) {
+      throw new Error(mapFirebaseAuthError(err));
+    }
+  }, []);
+
   const clearAuthNotice = useCallback(() => setAuthNotice(''), []);
 
   return (
@@ -183,6 +234,9 @@ export function AuthProvider({ children }) {
         signInWithEmail,
         signUpWithEmail,
         sendPasswordReset,
+        updateUserProfileInfo,
+        changeUserEmail,
+        resendVerificationEmail,
         logout,
       }}
     >

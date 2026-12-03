@@ -79,27 +79,27 @@ function HeroPreviewPanel() {
         <div className="rs-card shadow-hero p-6 sm:p-7">
           {/* Receipt header placeholder */}
           <div className="flex flex-col items-center space-y-2 pb-5 border-b border-line">
-            <div className="h-3.5 w-28 rounded-full bg-ink/15" />
-            <div className="h-2.5 w-20 rounded-full bg-muted/25" />
+            <div className="h-3.5 w-28 rounded-full rs-placeholder-bar" />
+            <div className="h-2.5 w-20 rounded-full rs-placeholder-bar-soft" />
           </div>
 
           {/* Line item placeholders */}
           <div className="py-5 space-y-3.5">
             <div className="flex items-center justify-between gap-4">
-              <div className="h-2.5 w-28 rounded-full bg-ink/15" />
-              <div className="h-2.5 w-12 rounded-full bg-ink/15" />
+              <div className="h-2.5 w-28 rounded-full rs-placeholder-bar" />
+              <div className="h-2.5 w-12 rounded-full rs-placeholder-bar" />
             </div>
             <div className="flex items-center justify-between gap-4">
-              <div className="h-2.5 w-24 rounded-full bg-ink/12" />
-              <div className="h-2.5 w-10 rounded-full bg-ink/12" />
+              <div className="h-2.5 w-24 rounded-full rs-placeholder-bar-soft" />
+              <div className="h-2.5 w-10 rounded-full rs-placeholder-bar-soft" />
             </div>
             <div className="flex items-center justify-between gap-4">
-              <div className="h-2.5 w-32 rounded-full bg-ink/15" />
-              <div className="h-2.5 w-14 rounded-full bg-ink/15" />
+              <div className="h-2.5 w-32 rounded-full rs-placeholder-bar" />
+              <div className="h-2.5 w-14 rounded-full rs-placeholder-bar" />
             </div>
             <div className="flex items-center justify-between gap-4">
-              <div className="h-2.5 w-20 rounded-full bg-ink/12" />
-              <div className="h-2.5 w-10 rounded-full bg-ink/12" />
+              <div className="h-2.5 w-20 rounded-full rs-placeholder-bar-soft" />
+              <div className="h-2.5 w-10 rounded-full rs-placeholder-bar-soft" />
             </div>
           </div>
 
@@ -251,7 +251,7 @@ export default function LandingPage() {
                   Verify uploaded receipts in seconds before approval.
                 </p>
               </div>
-              <Link to="/upload" className="rs-btn-pill-primary shrink-0">
+              <Link to={user ? '/upload' : '/login?mode=signup'} className="rs-btn-pill-primary shrink-0">
                 Get started
               </Link>
             </div>

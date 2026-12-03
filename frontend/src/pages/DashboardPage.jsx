@@ -66,8 +66,9 @@ function deriveRecentActivity(receipts) {
   });
 }
 
-export default function DashboardPage() {
+export default function DashboardPage({ view = 'receipts' }) {
   const navigate = useNavigate();
+  const isOverview = view === 'dashboard';
   const [stats, setStats] = useState({
     checked: 0,
     low_risk: 0,
@@ -237,8 +238,12 @@ export default function DashboardPage() {
 
   return (
     <AppShell
-      title="Receipts"
-      subtitle="Review extracted receipts and verification statuses."
+      title={isOverview ? 'Dashboard' : 'Receipts'}
+      subtitle={
+        isOverview
+          ? 'Verification overview and recent receipt checks.'
+          : 'Review extracted receipts and verification statuses.'
+      }
       rightRail={rightRail}
     >
       <div className="space-y-6">
