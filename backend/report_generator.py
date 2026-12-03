@@ -77,7 +77,11 @@ def generate_audit_report(result: dict) -> bytes:
 
     receipt = result.get("receipt") or {}
     verification = result.get("verification") or {}
-    duplicates = result.get("duplicate") or {}
+    duplicates = (
+    result.get("duplicate")
+    or (result.get("verification") or {}).get("duplicate")
+    or {}
+)
     risk = result.get("risk") or {}
     tampering = result.get("tampering_analysis") or {}
 

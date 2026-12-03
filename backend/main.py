@@ -1,6 +1,18 @@
 from contextlib import asynccontextmanager
 from pathlib import Path
 
+from fastapi.responses import FileResponse, Response
+
+from backend.database import (
+    initialize_db,
+    create_receipt,
+    update_receipt_result,
+    list_receipts,
+    get_receipt,
+    get_dashboard_stats,
+)
+from backend.report_generator import generate_audit_report
+
 from dotenv import load_dotenv
 from fastapi import (
     FastAPI,
@@ -17,11 +29,6 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 load_dotenv(PROJECT_ROOT / ".env")
 
 from backend.auth import get_current_user
-from backend.database import (
-    initialize_db,
-    create_receipt,
-    update_receipt_result,
-)
 from backend.upload import save_receipt
 from backend.ai_service import analyze_receipt_file
 from backend.normalizer import normalize_ai_result
@@ -155,5 +162,78 @@ async def analyze_uploaded_receipt(
             detail="Receipt analysis failed. Please try again.",
         )
 
+
+@api_router.get("/receipts")
+async def receipt_history(user: dict = Depends(get_current_user)):
+    return list_receipts(user["uid"])
+
+
+@api_router.get("/dashboard/stats")
+async def dashboard_stats(user: dict = Depends(get_current_user)):
+    return get_dashboard_stats(user["uid"])
+
+
+@api_router.get("/receipts/{receipt_id}")
+async def receipt_details(
+    receipt_id: str,
+    user: dict = Depends(get_current_user),
+):
+    record = get_receipt(receipt_id, user["uid"])
+
+    if record is None or record["result"] is None:
+        raise HTTPException(status_code=404, detail="Receipt not found.")
+
+    return {
+        **record["result"],
+        "receipt_id": record["receipt_id"],
+        "created_at": record["created_at"],
+    }
+
+
+@api_router.get("/receipts/{receipt_id}/file")
+async def receipt_original_file(
+    receipt_id: str,
+    user: dict = Depends(get_current_user),
+):
+    record = get_receipt(receipt_id, user["uid"])
+
+    if record is None:
+        raise HTTPException(status_code=404, detail="Receipt not found.")
+
+    originals_dir = (PROJECT_ROOT / "storage" / "originals").resolve()
+    file_path = (originals_dir / record["stored_filename"]).resolve()
+
+    # Ensure the stored path cannot escape the originals directory.
+    if file_path.parent != originals_dir or not file_path.is_file():
+        raise HTTPException(status_code=404, detail="Receipt file not found.")
+
+    return FileResponse(
+        path=file_path,
+        media_type=record["file_type"],
+        filename=record["original_filename"],
+    )
+
+
+@api_router.get("/receipts/{receipt_id}/report")
+async def receipt_audit_report(
+    receipt_id: str,
+    user: dict = Depends(get_current_user),
+):
+    record = get_receipt(receipt_id, user["uid"])
+
+    if record is None or record["result"] is None:
+        raise HTTPException(status_code=404, detail="Receipt not found.")
+
+    pdf_bytes = generate_audit_report(record["result"])
+
+    return Response(
+        content=pdf_bytes,
+        media_type="application/pdf",
+        headers={
+            "Content-Disposition": (
+                f'attachment; filename="ReceiptShield-{receipt_id}.pdf"'
+            )
+        },
+    )
 
 app.include_router(api_router)
