@@ -18,6 +18,8 @@ export default {
         soft: 'var(--soft)',
         primary: 'var(--primary)',
         'primary-hover': 'var(--primary-hover)',
+        secondary: 'var(--secondary)',
+        accent: 'var(--accent)',
         'active-nav-bg': 'var(--active-nav-bg)',
         'active-nav-text': 'var(--active-nav-text)',
       },

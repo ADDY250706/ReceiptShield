@@ -3,21 +3,24 @@
 @tailwind utilities;
 
 :root {
-  --bg: #FBF8F5;
+  --bg: #FAF9F6;
   --card: #FFFFFF;
   --rail: #FFFFFF;
-  --text: #16131F;
+  --text: #17151F;
   --muted: #5B5668;
   --border: #E6E0EC;
   --soft: #EFE9F3;
-  --primary: #6D33D6;
-  --primary-hover: #5A24BD;
+  --primary: #6D28D9;
+  --primary-hover: #5B21B6;
+  --secondary: #8B5CF6;
+  --accent: #A855F7;
   --primary-text: #FFFFFF;
   --active-nav-bg: #EDE4FB;
-  --active-nav-text: #4B1FA8;
+  --active-nav-text: #5B21B6;
   --grid: #ECE6DE;
-  --grad-start: #6D33D6;
-  --grad-end: #E0693A;
+  --grad-start: #6D28D9;
+  --grad-mid: #A855F7;
+  --grad-end: #EC4899;
 
   --success-bg: #CDEBD8;
   --success-text: #1F6B3F;
@@ -35,21 +38,24 @@
 }
 
 html.dark {
-  --bg: #14101F;
-  --card: #1E1930;
-  --rail: #1A1529;
-  --text: #F4F1FA;
+  --bg: #100D19;
+  --card: #191426;
+  --rail: #151120;
+  --text: #F8F7FC;
   --muted: #B4ADC4;
-  --border: #2E2744;
-  --soft: #2A2340;
-  --primary: #7C4DEB;
-  --primary-hover: #8D62F2;
+  --border: #2B2440;
+  --soft: #241D36;
+  --primary: #7C3AED;
+  --primary-hover: #8B5CF6;
+  --secondary: #8B5CF6;
+  --accent: #A855F7;
   --primary-text: #FFFFFF;
-  --active-nav-bg: #2F2552;
-  --active-nav-text: #E4D8FF;
-  --grid: #231D36;
-  --grad-start: #A98BFF;
-  --grad-end: #FF9A6B;
+  --active-nav-bg: #2B1F4C;
+  --active-nav-text: #E9DDFF;
+  --grid: #221B35;
+  --grad-start: #8B5CF6;
+  --grad-mid: #A855F7;
+  --grad-end: #EC4899;
 
   --success-bg: #16301F;
   --success-text: #8BE0AE;
@@ -57,7 +63,7 @@ html.dark {
   --warning-text: #F2CF6B;
   --danger-bg: #3A1818;
   --danger-text: #FF9C9C;
-  --neutral-bg: #2A2340;
+  --neutral-bg: #241D36;
   --neutral-text: #B4ADC4;
 }
 
@@ -85,10 +91,18 @@ html.dark {
 
 @layer components {
   .brand-gradient-text {
-    background-image: linear-gradient(90deg, var(--grad-start), var(--grad-end));
+    background-image: linear-gradient(90deg, var(--grad-start), var(--grad-mid), var(--grad-end));
     -webkit-background-clip: text;
     background-clip: text;
     color: transparent;
+  }
+
+  .rs-placeholder-bar {
+    background-color: color-mix(in srgb, var(--text) 14%, transparent);
+  }
+
+  .rs-placeholder-bar-soft {
+    background-color: color-mix(in srgb, var(--text) 10%, transparent);
   }
 
   .hero-editorial-grid {

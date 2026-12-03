@@ -51,13 +51,13 @@ export default function DashboardCharts({ stats, receipts = [] }) {
     }));
 
   const axisColor = isDark ? '#B4ADC4' : '#5B5668';
-  const gridColor = isDark ? '#231D36' : '#ECE6DE';
-  const brandLineColor = isDark ? '#7C4DEB' : '#6D33D6';
+  const gridColor = isDark ? '#221B35' : '#ECE6DE';
+  const brandLineColor = isDark ? '#8B5CF6' : '#6D28D9';
   const tooltipStyle = {
-    backgroundColor: isDark ? '#1E1930' : '#FFFFFF',
-    borderColor: isDark ? '#2E2744' : '#E6E0EC',
+    backgroundColor: isDark ? '#191426' : '#FFFFFF',
+    borderColor: isDark ? '#2B2440' : '#E6E0EC',
     borderRadius: '12px',
-    color: isDark ? '#F4F1FA' : '#16131F',
+    color: isDark ? '#F8F7FC' : '#17151F',
     fontSize: '13px',
   };
 

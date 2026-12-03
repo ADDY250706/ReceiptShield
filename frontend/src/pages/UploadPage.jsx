@@ -110,7 +110,7 @@ export default function UploadPage() {
   }
 
   async function handleUploadSubmit() {
-    if (!selectedFile) return;
+    if (!selectedFile || isAnalyzing) return;
     setError(null);
     setProcessingStatus('UPLOADED');
 
@@ -235,6 +235,7 @@ export default function UploadPage() {
             <div className="mt-6 flex justify-end">
               <button
                 type="button"
+                disabled={isAnalyzing}
                 onClick={handleUploadSubmit}
                 className="rs-btn-primary w-full sm:w-auto"
               >

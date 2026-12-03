@@ -27,7 +27,7 @@ export default function PublicNavbar() {
   async function handleMobileLogout() {
     setMenuOpen(false);
     await logout();
-    navigate('/login');
+    navigate('/');
   }
 
   return (
@@ -68,7 +68,7 @@ export default function PublicNavbar() {
             </div>
           ) : (
             <Link
-              to="/login"
+              to="/login?mode=signup"
               className="rs-btn-pill-primary !py-[10px] !px-[22px] text-[14px]"
             >
               Get started
@@ -144,7 +144,7 @@ export default function PublicNavbar() {
                 Log in
               </Link>
               <Link
-                to="/login"
+                to="/login?mode=signup"
                 onClick={() => setMenuOpen(false)}
                 className="rs-btn-pill-primary w-full text-center"
               >

@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react';
-import { Link, useLocation, useNavigate } from 'react-router-dom';
+import { Link, useLocation, useNavigate, useSearchParams } from 'react-router-dom';
+import { Eye, EyeOff } from 'lucide-react';
 import Logo from '../components/Logo';
 import ThemeToggle from '../components/ThemeToggle';
 import { useAuth } from '../context/AuthContext';
@@ -14,6 +15,7 @@ const RIGHT_CHIPS = [
 export default function LoginPage() {
   const navigate = useNavigate();
   const location = useLocation();
+  const [searchParams, setSearchParams] = useSearchParams();
   const { showToast } = useToast();
   const {
     user,
@@ -27,10 +29,14 @@ export default function LoginPage() {
     sendPasswordReset,
   } = useAuth();
 
-  const [mode, setMode] = useState('signin'); // 'signin' | 'signup' | 'reset'
+  const initialModeParam = searchParams.get('mode');
+  const [mode, setMode] = useState(
+    initialModeParam === 'signup' || initialModeParam === 'reset' ? initialModeParam : 'signin'
+  );
   const [name, setName] = useState('');
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
+  const [showPassword, setShowPassword] = useState(false);
   const [rememberMe, setRememberMe] = useState(true);
   const [submitting, setSubmitting] = useState(false);
 
@@ -41,6 +47,15 @@ export default function LoginPage() {
   const destination = location.state?.from?.pathname || '/upload';
 
   useEffect(() => {
+    const paramMode = searchParams.get('mode');
+    if (paramMode === 'signup' || paramMode === 'reset') {
+      setMode(paramMode);
+    } else if (!paramMode) {
+      setMode((prev) => (prev === 'signup' ? 'signin' : prev));
+    }
+  }, [searchParams]);
+
+  useEffect(() => {
     if (!initializing && user) {
       navigate(destination, { replace: true });
     }
@@ -48,6 +63,11 @@ export default function LoginPage() {
 
   function switchMode(nextMode) {
     setMode(nextMode);
+    if (nextMode === 'signup' || nextMode === 'reset') {
+      setSearchParams({ mode: nextMode }, { replace: true });
+    } else {
+      setSearchParams({}, { replace: true });
+    }
     setFieldErrors({ name: '', email: '', password: '' });
     setFormError('');
     setInfoMessage('');
@@ -109,7 +129,7 @@ export default function LoginPage() {
       if (mode === 'signin') {
         await signInWithEmail(email, password);
       } else if (mode === 'signup') {
-        await signUpWithEmail(email, password);
+        await signUpWithEmail(email, password, name);
         showToast('Verification email sent. Please check your inbox.');
       } else {
         await sendPasswordReset(email);
@@ -249,21 +269,37 @@ export default function LoginPage() {
                 <label htmlFor="login-password" className="block text-[14px] font-medium text-ink">
                   Password
                 </label>
-                <input
-                  id="login-password"
-                  type="password"
-                  autoComplete={mode === 'signup' ? 'new-password' : 'current-password'}
-                  placeholder="Enter password"
-                  value={password}
-                  onChange={(e) => {
-                    setPassword(e.target.value);
-                    if (fieldErrors.password) setFieldErrors((prev) => ({ ...prev, password: '' }));
-                  }}
-                  aria-invalid={Boolean(fieldErrors.password)}
-                  aria-describedby={fieldErrors.password ? 'login-password-error' : undefined}
-                  disabled={!isConfigured}
-                  className="mt-1.5 rs-input"
-                />
+                <div className="relative mt-1.5">
+                  <input
+                    id="login-password"
+                    type={showPassword ? 'text' : 'password'}
+                    autoComplete={mode === 'signup' ? 'new-password' : 'current-password'}
+                    placeholder="Enter password"
+                    value={password}
+                    onChange={(e) => {
+                      setPassword(e.target.value);
+                      if (fieldErrors.password) setFieldErrors((prev) => ({ ...prev, password: '' }));
+                    }}
+                    aria-invalid={Boolean(fieldErrors.password)}
+                    aria-describedby={fieldErrors.password ? 'login-password-error' : undefined}
+                    disabled={!isConfigured}
+                    className="rs-input !pr-11"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setShowPassword((prev) => !prev)}
+                    aria-label={showPassword ? 'Hide password' : 'Show password'}
+                    aria-pressed={showPassword}
+                    disabled={!isConfigured}
+                    className="absolute right-2.5 top-1/2 -translate-y-1/2 inline-flex h-8 w-8 items-center justify-center rounded-[10px] text-muted hover:text-ink hover:bg-soft transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary"
+                  >
+                    {showPassword ? (
+                      <EyeOff className="h-4 w-4" aria-hidden="true" />
+                    ) : (
+                      <Eye className="h-4 w-4" aria-hidden="true" />
+                    )}
+                  </button>
+                </div>
                 {fieldErrors.password && (
                   <p id="login-password-error" className="mt-1.5 text-[12px] text-[var(--danger-text)]">
                     {fieldErrors.password}
@@ -400,10 +436,10 @@ export default function LoginPage() {
           <div className="relative my-auto py-10 max-w-[340px] mx-auto w-full">
             <div className="rs-card shadow-hero p-7">
               <div className="space-y-3">
-                <div className="h-3 w-28 rounded-full bg-ink/20" />
-                <div className="h-2.5 w-full rounded-full bg-ink/12" />
-                <div className="h-2.5 w-4/5 rounded-full bg-ink/12" />
-                <div className="h-2.5 w-3/4 rounded-full bg-ink/12" />
+                <div className="h-3 w-28 rounded-full rs-placeholder-bar" />
+                <div className="h-2.5 w-full rounded-full rs-placeholder-bar-soft" />
+                <div className="h-2.5 w-4/5 rounded-full rs-placeholder-bar-soft" />
+                <div className="h-2.5 w-3/4 rounded-full rs-placeholder-bar-soft" />
               </div>
               <div className="mt-5 pt-4 border-t border-dashed border-line flex items-center justify-between">
                 <span className="text-[12px] font-mono uppercase tracking-wider text-muted">

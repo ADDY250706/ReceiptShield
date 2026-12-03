@@ -5,6 +5,9 @@ import LoginPage from './pages/LoginPage';
 import UploadPage from './pages/UploadPage';
 import ResultPage from './pages/ResultPage';
 import DashboardPage from './pages/DashboardPage';
+import FlaggedPage from './pages/FlaggedPage';
+import ReportsPage from './pages/ReportsPage';
+import SettingsPage from './pages/SettingsPage';
 import PrivacyPage from './pages/PrivacyPage';
 import TermsPage from './pages/TermsPage';
 
@@ -15,6 +18,14 @@ export default function App() {
       <Route path="/login" element={<LoginPage />} />
       <Route path="/privacy" element={<PrivacyPage />} />
       <Route path="/terms" element={<TermsPage />} />
+      <Route
+        path="/dashboard"
+        element={
+          <ProtectedRoute>
+            <DashboardPage view="dashboard" />
+          </ProtectedRoute>
+        }
+      />
       <Route
         path="/upload"
         element={
@@ -27,7 +38,7 @@ export default function App() {
         path="/receipts"
         element={
           <ProtectedRoute>
-            <DashboardPage />
+            <DashboardPage view="receipts" />
           </ProtectedRoute>
         }
       />
@@ -36,6 +47,30 @@ export default function App() {
         element={
           <ProtectedRoute>
             <ResultPage />
+          </ProtectedRoute>
+        }
+      />
+      <Route
+        path="/flagged"
+        element={
+          <ProtectedRoute>
+            <FlaggedPage />
+          </ProtectedRoute>
+        }
+      />
+      <Route
+        path="/reports"
+        element={
+          <ProtectedRoute>
+            <ReportsPage />
+          </ProtectedRoute>
+        }
+      />
+      <Route
+        path="/settings"
+        element={
+          <ProtectedRoute>
+            <SettingsPage />
           </ProtectedRoute>
         }
       />
