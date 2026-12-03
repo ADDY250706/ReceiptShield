@@ -5,17 +5,24 @@ __pycache__/
 .venv/
 venv/
 .env
+.env.*
+!.env.example
+
 
 # Local databases
-*.db
-*.sqlite
-*.sqlite3
+storage/*.db
+storage/*.sqlite
+storage/*.sqlite3
 
 # Uploaded receipts
 storage/originals/*
 storage/processed/*
 !storage/originals/.gitkeep
 !storage/processed/.gitkeep
+
+#Firebase service-account credentials
+*service-account*.json
+firebase-adminsdk-*.json
 
 # Frontend dependencies and builds
 node_modules/

@@ -179,7 +179,7 @@ def parse_items(raw_items: Any, warnings: List[str]) -> List[Dict[str, Any]]:
             warnings,
         )
         line_total = parse_monetary(
-            item.get("total_price") if "total_price" in item else item.get("total"),
+            item.get("total_price") or item.get("total") or item.get("amount"),
             f"items[{idx}].total_price",
             warnings,
         )
