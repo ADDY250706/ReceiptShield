@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useState } from 'react';
 import { Link, useParams } from 'react-router-dom';
-import { ArrowLeft, Check, Copy, Download, Plus } from 'lucide-react';
-import AppNavbar from '../components/AppNavbar';
+import { Check, Copy, Download } from 'lucide-react';
+import AppShell from '../components/AppShell';
 import StatusPill from '../components/StatusPill';
 import RiskScoreRing from '../components/RiskScoreRing';
 import ReceiptPreview from '../components/ReceiptPreview';
@@ -9,6 +9,7 @@ import ErrorBanner from '../components/ErrorBanner';
 import { downloadAuditReport, getReceipt } from '../services/api';
 import { formatCurrency, formatReceiptDate, getFieldInfo } from '../utils/formatters';
 import {
+  DOT_COLORS,
   getCheckStatusBadge,
   getOverallDuplicateStatus,
   getRiskLevelBadge,
@@ -18,18 +19,14 @@ import { useToast } from '../context/ToastContext';
 function DetailValue({ field, formatter }) {
   const info = getFieldInfo(field);
   if (info.status === 'MISSING' || info.value === null || info.value === undefined) {
-    return (
-      <span className="text-[14px] font-medium text-text-secondary">
-        Not found
-      </span>
-    );
+    return <span className="text-[14px] font-medium text-muted">Not found</span>;
   }
   const display = formatter ? formatter(info.value) : String(info.value);
   return (
     <span className="inline-flex items-center gap-2 flex-wrap justify-end">
-      <span className="text-[14px] font-semibold text-text-primary">{display}</span>
+      <span className="text-[14px] font-semibold text-ink">{display}</span>
       {info.status === 'LOW_CONFIDENCE' && (
-        <StatusPill label="Low confidence" tone="amber" />
+        <StatusPill label="Low confidence" tone="amber" showDot />
       )}
     </span>
   );
@@ -42,20 +39,20 @@ function DuplicateRow({ label, entry }) {
   return (
     <div className="py-3.5 flex items-center justify-between gap-3 flex-wrap">
       <div className="min-w-0">
-        <p className="text-[14px] font-medium text-text-primary">{label}</p>
+        <p className="text-[14px] font-medium text-ink">{label}</p>
         {matchedId && (
-          <p className="mt-0.5 text-[13px] text-text-secondary">
+          <p className="mt-0.5 text-[13px] text-muted">
             Matched receipt:{' '}
             <Link
               to={`/receipts/${matchedId}`}
-              className="font-semibold text-accent-hover dark:text-accent hover:underline"
+              className="font-semibold text-primary dark:text-active-nav-text hover:underline"
             >
               {matchedId}
             </Link>
           </p>
         )}
       </div>
-      <StatusPill label={badge.label} tone={badge.tone} />
+      <StatusPill label={badge.label} tone={badge.tone} showDot />
     </div>
   );
 }
@@ -66,21 +63,25 @@ export default function ResultPage() {
   const [data, setData] = useState(null);
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState(null);
-  const [reportError, setReportError] = useState(null);
+  const [reportError, setReportError] = useState(false);
   const [downloading, setDownloading] = useState(false);
   const [copiedId, setCopiedId] = useState(false);
 
   const loadReceipt = useCallback(async () => {
     setLoading(true);
     setLoadError(null);
-    setReportError(null);
+    setReportError(false);
     try {
       const res = await getReceipt(id);
       setData(res);
     } catch (err) {
+      console.error('Failed to load receipt detail:', err);
       setLoadError({
         code: err?.code || 'ERROR',
-        message: err?.message || 'Service unavailable. Could not load receipt details.',
+        message:
+          err?.code === 'NOT_FOUND'
+            ? 'We could not find an analysis record for that receipt.'
+            : 'We could not reach the verification service right now. Please try again.',
       });
     } finally {
       setLoading(false);
@@ -106,15 +107,14 @@ export default function ResultPage() {
   async function handleDownloadReport() {
     if (!data) return;
     setDownloading(true);
-    setReportError(null);
+    setReportError(false);
     try {
       await downloadAuditReport(data.receipt_id);
       showToast('Audit report downloaded.');
     } catch (err) {
-      const msg =
-        err?.message || 'Could not generate the audit report right now. Please try again.';
-      setReportError(msg);
-      showToast(msg, 'error');
+      console.error('Failed to download report:', err);
+      setReportError(true);
+      showToast('Could not generate the audit report right now.', 'error');
     } finally {
       setDownloading(false);
     }
@@ -122,36 +122,27 @@ export default function ResultPage() {
 
   if (loading) {
     return (
-      <div className="min-h-screen flex flex-col bg-background">
-        <AppNavbar />
-        <main className="flex-1 max-w-[1200px] w-full mx-auto px-5 sm:px-8 py-10 space-y-6">
-          <div className="h-9 w-60 rounded bg-surface-secondary animate-pulse" />
-          <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
-            <div className="lg:col-span-6 rs-card p-6 h-[520px] animate-pulse" />
-            <div className="lg:col-span-6 space-y-5">
-              <div className="rs-card p-6 h-36 animate-pulse" />
-              <div className="rs-card p-6 h-60 animate-pulse" />
-            </div>
+      <AppShell title="Receipt verification" backTo="/receipts" backLabel="Back to receipts">
+        <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
+          <div className="lg:col-span-6 rs-card p-6 h-[520px] animate-pulse" />
+          <div className="lg:col-span-6 space-y-5">
+            <div className="rs-card p-6 h-36 animate-pulse" />
+            <div className="rs-card p-6 h-64 animate-pulse" />
           </div>
-        </main>
-      </div>
+        </div>
+      </AppShell>
     );
   }
 
   if (loadError || !data) {
     const isNotFound = loadError?.code === 'NOT_FOUND';
     return (
-      <div className="min-h-screen flex flex-col bg-background">
-        <AppNavbar />
-        <main className="flex-1 max-w-[720px] w-full mx-auto px-5 sm:px-8 py-12">
+      <AppShell title="Receipt verification" backTo="/receipts" backLabel="Back to receipts">
+        <div className="max-w-[720px]">
           {isNotFound ? (
             <div className="rs-card p-8 text-center">
-              <h1 className="text-[22px] font-bold text-text-primary">
-                Receipt not found
-              </h1>
-              <p className="mt-2 text-[15px] text-text-secondary">
-                We could not find an analysis record for that receipt.
-              </p>
+              <h2 className="text-[22px] font-bold text-ink">Receipt not found</h2>
+              <p className="mt-2 text-[15px] text-muted">{loadError?.message}</p>
               <div className="mt-6 flex flex-wrap items-center justify-center gap-3">
                 <Link to="/receipts" className="rs-btn-secondary">
                   Back to receipts
@@ -163,23 +154,20 @@ export default function ResultPage() {
             </div>
           ) : (
             <ErrorBanner
-              title={
-                loadError?.code === 'SERVICE_UNAVAILABLE'
-                  ? 'Service unavailable'
-                  : 'Unable to open receipt'
-              }
+              title="Unable to open receipt"
               message={loadError?.message}
               onRetry={loadReceipt}
             />
           )}
-        </main>
-      </div>
+        </div>
+      </AppShell>
     );
   }
 
   const receipt = data.receipt || {};
   const merchantInfo = getFieldInfo(receipt.merchant);
   const dateInfo = getFieldInfo(receipt.date);
+  const totalInfo = getFieldInfo(receipt.total);
   const items = Array.isArray(receipt.items) ? receipt.items : [];
   const verification = data.verification || {};
   const duplicate = verification.duplicate || {};
@@ -187,329 +175,339 @@ export default function ResultPage() {
   const risk = data.risk || {};
   const riskBadge = getRiskLevelBadge(risk.level);
 
+  const dupStatus = getOverallDuplicateStatus(duplicate);
+  const duplicateExplanation =
+    dupStatus === 'MATCH'
+      ? 'Matching receipt already exists in your records.'
+      : dupStatus === 'POTENTIAL_MATCH'
+      ? 'Visually similar receipt found; confirm before approving.'
+      : dupStatus === 'PASS' || dupStatus === 'CLEAR'
+      ? 'No matching prior submissions detected.'
+      : 'Duplicate comparison did not run.';
+
+  const requiredMissing = verification.required_fields?.missing_fields || [];
+  const requiredExplanation =
+    verification.required_fields?.status === 'PASS'
+      ? 'Merchant, date, and total were found.'
+      : requiredMissing.length > 0
+      ? `Missing fields: ${requiredMissing.join(', ').replace(/_/g, ' ')}.`
+      : 'Required field check was not completed.';
+
+  const imageExplanation =
+    tampering.status === 'CLEAR'
+      ? 'No localized visual anomalies flagged.'
+      : tampering.status === 'REVIEW_REQUIRED'
+      ? 'One or more regions were flagged for closer review.'
+      : 'Image integrity check was not available.';
+
   const checks = [
     {
       label: 'Totals add up',
       badge: getCheckStatusBadge(verification.arithmetic?.status),
-      detail:
-        verification.arithmetic?.status === 'MISMATCH'
-          ? verification.arithmetic?.message
-          : null,
+      explanation:
+        verification.arithmetic?.message ||
+        (verification.arithmetic?.status === 'PASS'
+          ? 'Line items and tax match printed total.'
+          : 'Arithmetic check was not completed.'),
     },
     {
       label: 'Duplicate check',
-      badge: getCheckStatusBadge(getOverallDuplicateStatus(duplicate)),
+      badge: getCheckStatusBadge(dupStatus),
+      explanation: duplicateExplanation,
     },
     {
       label: 'Required details',
       badge: getCheckStatusBadge(verification.required_fields?.status),
-    },
-    {
-      label: 'Date check',
-      badge: getCheckStatusBadge(verification.date?.status),
+      explanation: requiredExplanation,
     },
     {
       label: 'Image check',
       badge: getCheckStatusBadge(tampering.status),
+      explanation: imageExplanation,
     },
   ];
 
   const tamperingBadge = getCheckStatusBadge(tampering.status);
   const indicators = Array.isArray(tampering.indicators) ? tampering.indicators : [];
 
+  const titleText =
+    merchantInfo.status === 'MISSING' || !merchantInfo.value
+      ? 'Receipt details'
+      : merchantInfo.value;
+
+  const subtitleNode = (
+    <div className="flex items-center gap-3 flex-wrap">
+      <span>Date: {formatReceiptDate(dateInfo.value) || 'Not found'}</span>
+      <span aria-hidden="true">·</span>
+      <button
+        type="button"
+        onClick={handleCopyId}
+        aria-label="Copy receipt ID"
+        className="inline-flex items-center gap-1.5 rounded-full border border-line bg-card px-3 py-0.5 text-[12px] font-mono font-semibold text-ink hover:bg-soft transition-colors duration-150"
+      >
+        <span>ID: {data.receipt_id}</span>
+        {copiedId ? (
+          <Check className="h-3.5 w-3.5 text-[var(--dot-green)]" aria-hidden="true" />
+        ) : (
+          <Copy className="h-3.5 w-3.5 text-muted" aria-hidden="true" />
+        )}
+      </button>
+      {merchantInfo.status === 'LOW_CONFIDENCE' && (
+        <StatusPill label="Low confidence" tone="amber" showDot />
+      )}
+    </div>
+  );
+
+  const headerActions = (
+    <button
+      type="button"
+      disabled={downloading}
+      onClick={handleDownloadReport}
+      className="rs-btn-secondary shrink-0"
+    >
+      <Download className="h-4 w-4" aria-hidden="true" />
+      {downloading ? 'Preparing report...' : 'Download report'}
+    </button>
+  );
+
   return (
-    <div className="min-h-screen flex flex-col bg-background text-text-primary">
-      <AppNavbar />
+    <AppShell
+      title={titleText}
+      subtitle={subtitleNode}
+      backTo="/receipts"
+      backLabel="← Back to receipts"
+      headerActions={headerActions}
+    >
+      <div className="space-y-6">
+        {reportError && (
+          <ErrorBanner
+            title="Report download failed"
+            message="We could not generate the audit report right now. Please try again."
+            onRetry={handleDownloadReport}
+          />
+        )}
 
-      <main className="flex-1">
-        <div className="max-w-[1200px] mx-auto px-5 sm:px-8 py-8 sm:py-10">
-          <div className="mb-4">
-            <Link
-              to="/receipts"
-              className="inline-flex items-center gap-1.5 text-[14px] font-medium text-text-secondary hover:text-text-primary transition-colors duration-150"
-            >
-              <ArrowLeft className="h-4 w-4" aria-hidden="true" />
-              Back to receipts
-            </Link>
-          </div>
+        <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
+          {/* Left column: Original receipt image/PDF + Items table */}
+          <div className="lg:col-span-6 space-y-6 min-w-0">
+            <ReceiptPreview
+              receiptId={data.receipt_id}
+              pages={data.ocr?.pages}
+              suspiciousRegions={tampering.suspicious_regions}
+            />
 
-          {/* Header */}
-          <div className="flex flex-col md:flex-row md:items-center md:justify-between gap-4">
-            <div>
-              <div className="flex items-center gap-2.5 flex-wrap">
-                <h1 className="text-[26px] sm:text-[30px] font-bold tracking-[-0.02em]">
-                  {merchantInfo.status === 'MISSING' || !merchantInfo.value
-                    ? 'Not found'
-                    : merchantInfo.value}
-                </h1>
-                {merchantInfo.status === 'LOW_CONFIDENCE' && (
-                  <StatusPill label="Low confidence" tone="amber" />
-                )}
-              </div>
-              <div className="mt-1.5 flex items-center gap-3 flex-wrap text-[14px] text-text-secondary">
-                <span>Date: {formatReceiptDate(dateInfo.value) || 'Not found'}</span>
-                <span aria-hidden="true">·</span>
-                <button
-                  type="button"
-                  onClick={handleCopyId}
-                  aria-label="Copy receipt ID"
-                  className="inline-flex items-center gap-1.5 rounded-[8px] border border-border bg-surface px-2.5 py-0.5 text-[12px] font-semibold text-text-primary hover:bg-hover-background transition-colors duration-150"
+            <section className="rs-card p-6 sm:p-7" aria-labelledby="items-heading">
+              <h2 id="items-heading" className="text-[16px] font-bold text-ink">
+                Items
+              </h2>
+
+              {items.length === 0 ? (
+                <p className="mt-3 text-[14px] text-muted">
+                  No line items extracted from this receipt.
+                </p>
+              ) : (
+                <div
+                  className="mt-4 overflow-x-auto"
+                  tabIndex={0}
+                  role="region"
+                  aria-label="Receipt line items"
                 >
-                  <span>ID: {data.receipt_id}</span>
-                  {copiedId ? (
-                    <Check
-                      className="h-3.5 w-3.5 text-[var(--status-pass-accent)]"
-                      aria-hidden="true"
-                    />
-                  ) : (
-                    <Copy className="h-3.5 w-3.5 text-text-secondary" aria-hidden="true" />
-                  )}
-                </button>
-              </div>
-            </div>
-
-            <div className="flex flex-wrap items-center gap-3">
-              <Link to="/upload" className="rs-btn-secondary">
-                <Plus className="h-4 w-4" aria-hidden="true" />
-                Analyze another
-              </Link>
-              <button
-                type="button"
-                disabled={downloading}
-                onClick={handleDownloadReport}
-                className="rs-btn-primary shrink-0"
-              >
-                <Download className="h-4 w-4" aria-hidden="true" />
-                {downloading ? 'Preparing report...' : 'Download report'}
-              </button>
-            </div>
+                  <table className="w-full min-w-[420px] border-collapse text-left">
+                    <thead>
+                      <tr className="border-b border-line text-[12px] font-semibold uppercase tracking-wide text-muted">
+                        <th className="pb-2.5 pr-4">Item</th>
+                        <th className="pb-2.5 px-3 text-right">Qty</th>
+                        <th className="pb-2.5 px-3 text-right">Unit price</th>
+                        <th className="pb-2.5 pl-3 text-right">Line total</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-line text-[14px]">
+                      {items.map((item, idx) => (
+                        <tr key={`${item.name}-${idx}`}>
+                          <td className="py-3 pr-4 font-medium text-ink">
+                            {item.name || 'Not found'}
+                          </td>
+                          <td className="py-3 px-3 text-right text-muted">
+                            {item.quantity ?? '—'}
+                          </td>
+                          <td className="py-3 px-3 text-right text-muted">
+                            {formatCurrency(item.unit_price) ?? '—'}
+                          </td>
+                          <td className="py-3 pl-3 text-right font-semibold text-ink">
+                            {formatCurrency(item.line_total) ?? '—'}
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+            </section>
           </div>
 
-          {reportError && (
-            <div className="mt-5">
-              <ErrorBanner
-                title="Report download failed"
-                message={reportError}
-                onRetry={handleDownloadReport}
-              />
-            </div>
-          )}
-
-          {/* Two-column body */}
-          <div className="mt-7 grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
-            {/* Left column: Receipt preview + Items table */}
-            <div className="lg:col-span-6 space-y-6 min-w-0">
-              <ReceiptPreview
-                receiptId={data.receipt_id}
-                pages={data.ocr?.pages}
-                suspiciousRegions={tampering.suspicious_regions}
-              />
-
-              {/* Items table */}
-              <section className="rs-card p-6 sm:p-7" aria-labelledby="items-heading">
-                <h2 id="items-heading" className="text-[16px] font-bold">
-                  Items
-                </h2>
-
-                {items.length === 0 ? (
-                  <p className="mt-3 text-[14px] text-text-secondary">
-                    No line items extracted from this receipt.
-                  </p>
-                ) : (
-                  <div
-                    className="mt-4 overflow-x-auto"
-                    tabIndex={0}
-                    role="region"
-                    aria-label="Receipt line items"
-                  >
-                    <table className="w-full min-w-[420px] border-collapse text-left">
-                      <thead>
-                        <tr className="border-b border-border text-[12px] font-semibold uppercase tracking-wide text-text-secondary">
-                          <th className="pb-2.5 pr-4">Item</th>
-                          <th className="pb-2.5 px-3 text-right">Qty</th>
-                          <th className="pb-2.5 px-3 text-right">Unit price</th>
-                          <th className="pb-2.5 pl-3 text-right">Line total</th>
-                        </tr>
-                      </thead>
-                      <tbody className="divide-y divide-border text-[14px]">
-                        {items.map((item, idx) => (
-                          <tr key={`${item.name}-${idx}`}>
-                            <td className="py-3 pr-4 font-medium">
-                              {item.name || 'Not found'}
-                            </td>
-                            <td className="py-3 px-3 text-right text-text-secondary">
-                              {item.quantity ?? '—'}
-                            </td>
-                            <td className="py-3 px-3 text-right text-text-secondary">
-                              {formatCurrency(item.unit_price) ?? '—'}
-                            </td>
-                            <td className="py-3 pl-3 text-right font-semibold">
-                              {formatCurrency(item.line_total) ?? '—'}
-                            </td>
-                          </tr>
-                        ))}
-                      </tbody>
-                    </table>
+          {/* Right column: Risk summary, Checklist, Duplicate checks, Image review, Details */}
+          <div className="lg:col-span-6 space-y-5 min-w-0">
+            <div>
+              <section className="rs-card p-6 sm:p-7" aria-label="Risk summary">
+                <div className="flex items-start justify-between gap-4 flex-wrap pb-4 border-b border-line">
+                  <div>
+                    <p className="text-[12px] font-mono uppercase tracking-wider text-muted">
+                      Extracted total
+                    </p>
+                    <p className="mt-1 text-[24px] font-extrabold tracking-[-0.02em] text-ink">
+                      {totalInfo.value !== null && totalInfo.value !== undefined
+                        ? formatCurrency(totalInfo.value)
+                        : 'Not found'}
+                    </p>
                   </div>
+                  <div className="flex items-center gap-3">
+                    <RiskScoreRing score={risk.score} level={risk.level} />
+                    <StatusPill label={riskBadge.label} tone={riskBadge.tone} showDot />
+                  </div>
+                </div>
+
+                {Array.isArray(risk.reasons) && risk.reasons.length > 0 && (
+                  <ul className="mt-4 space-y-1.5 text-[14px] leading-[21px] text-ink">
+                    {risk.reasons.map((reason, idx) => (
+                      <li key={idx}>{reason}</li>
+                    ))}
+                  </ul>
+                )}
+
+                {data.recommendation && (
+                  <p className="mt-2.5 text-[14px] leading-[20px] text-muted">
+                    {data.recommendation}
+                  </p>
                 )}
               </section>
+              <p className="mt-2 px-1 text-[13px] text-muted">
+                Automated review. A person should confirm flagged receipts before any payout.
+              </p>
             </div>
 
-            {/* Right column: Risk, Checks, Duplicate checks, Tampering, Details */}
-            <div className="lg:col-span-6 space-y-5 min-w-0">
-              {/* Risk summary card */}
-              <div>
-                <section className="rs-card p-6 sm:p-7" aria-label="Risk summary">
-                  <div className="flex items-start gap-5">
-                    <RiskScoreRing score={risk.score} level={risk.level} />
-
-                    <div className="flex-1 min-w-0">
-                      <StatusPill label={riskBadge.label} tone={riskBadge.tone} />
-
-                      {Array.isArray(risk.reasons) && risk.reasons.length > 0 && (
-                        <ul className="mt-2.5 space-y-1 text-[14px] leading-[21px]">
-                          {risk.reasons.map((reason, idx) => (
-                            <li key={idx}>{reason}</li>
-                          ))}
-                        </ul>
-                      )}
-
-                      {data.recommendation && (
-                        <p className="mt-2 text-[14px] leading-[20px] text-text-secondary">
-                          {data.recommendation}
-                        </p>
-                      )}
-                    </div>
-                  </div>
-                </section>
-                <p className="mt-2 px-1 text-[13px] text-text-secondary">
-                  Automated review. A person should confirm flagged receipts.
-                </p>
-              </div>
-
-              {/* Checks card */}
-              <section className="rs-card p-6 sm:p-7" aria-labelledby="checks-heading">
-                <h2 id="checks-heading" className="text-[16px] font-bold">
-                  Checks
-                </h2>
-                <div className="mt-3 divide-y divide-border">
-                  {checks.map((item) => (
+            {/* Verification checklist */}
+            <section className="rs-card p-6 sm:p-7" aria-labelledby="checks-heading">
+              <h2 id="checks-heading" className="text-[16px] font-bold text-ink">
+                Verification checklist
+              </h2>
+              <div className="mt-3 divide-y divide-line">
+                {checks.map((item) => {
+                  const dotClass = DOT_COLORS[item.badge.tone] || DOT_COLORS.neutral;
+                  return (
                     <div
                       key={item.label}
-                      className="py-3.5 flex items-center justify-between gap-3"
+                      className="py-3.5 flex items-start justify-between gap-3"
                     >
-                      <div className="min-w-0">
-                        <p className="text-[14px] font-medium">{item.label}</p>
-                        {item.detail && (
-                          <p className="mt-0.5 text-[13px] text-text-secondary">
-                            {item.detail}
-                          </p>
-                        )}
+                      <div className="flex items-start gap-3 min-w-0">
+                        <span
+                          className={`mt-1.5 h-2.5 w-2.5 rounded-full shrink-0 ${dotClass}`}
+                          aria-hidden="true"
+                        />
+                        <div className="min-w-0">
+                          <p className="text-[14px] font-semibold text-ink">{item.label}</p>
+                          <p className="mt-0.5 text-[13px] text-muted">{item.explanation}</p>
+                        </div>
                       </div>
                       <StatusPill label={item.badge.label} tone={item.badge.tone} />
                     </div>
+                  );
+                })}
+              </div>
+            </section>
+
+            {/* Duplicate checks breakdown */}
+            <section className="rs-card p-6 sm:p-7" aria-labelledby="duplicates-heading">
+              <h2 id="duplicates-heading" className="text-[16px] font-bold text-ink">
+                Duplicate checks
+              </h2>
+              <div className="mt-3 divide-y divide-line">
+                <DuplicateRow label="Exact file" entry={duplicate.exact_file} />
+                <DuplicateRow label="Visually similar" entry={duplicate.visual_similarity} />
+                <DuplicateRow label="Same transaction" entry={duplicate.transaction} />
+              </div>
+            </section>
+
+            {/* Image review card */}
+            <section className="rs-card p-6 sm:p-7" aria-labelledby="tampering-heading">
+              <div className="flex items-center justify-between gap-3">
+                <h2 id="tampering-heading" className="text-[16px] font-bold text-ink">
+                  Image integrity
+                </h2>
+                <StatusPill label={tamperingBadge.label} tone={tamperingBadge.tone} showDot />
+              </div>
+
+              {indicators.length > 0 ? (
+                <ul className="mt-4 space-y-2.5">
+                  {indicators.map((indicator, idx) => (
+                    <li
+                      key={idx}
+                      className="rounded-[12px] border border-line bg-soft px-3.5 py-2.5 flex items-center justify-between gap-3 flex-wrap"
+                    >
+                      <span className="text-[14px] text-ink">{indicator.description}</span>
+                      {indicator.confidence !== null && indicator.confidence !== undefined && (
+                        <span className="text-[12px] font-semibold text-muted whitespace-nowrap">
+                          Score: {indicator.confidence}
+                        </span>
+                      )}
+                    </li>
                   ))}
+                </ul>
+              ) : (
+                <p className="mt-3 text-[14px] text-muted">
+                  {tampering.status === 'CLEAR'
+                    ? 'No visual anomalies flagged.'
+                    : 'Image integrity check was not available for this receipt.'}
+                </p>
+              )}
+            </section>
+
+            {/* Extracted details card */}
+            <section className="rs-card p-6 sm:p-7" aria-labelledby="details-heading">
+              <h2 id="details-heading" className="text-[16px] font-bold text-ink">
+                Extracted information
+              </h2>
+              <dl className="mt-3 divide-y divide-line">
+                <div className="py-3 flex items-center justify-between gap-4">
+                  <dt className="text-[14px] text-muted">Merchant</dt>
+                  <dd className="text-right">
+                    <DetailValue field={receipt.merchant} />
+                  </dd>
                 </div>
-              </section>
-
-              {/* Duplicate card (3 separate rows) */}
-              <section className="rs-card p-6 sm:p-7" aria-labelledby="duplicates-heading">
-                <h2 id="duplicates-heading" className="text-[16px] font-bold">
-                  Duplicate checks
-                </h2>
-                <div className="mt-3 divide-y divide-border">
-                  <DuplicateRow label="Exact file" entry={duplicate.exact_file} />
-                  <DuplicateRow
-                    label="Visually similar"
-                    entry={duplicate.visual_similarity}
-                  />
-                  <DuplicateRow label="Same transaction" entry={duplicate.transaction} />
+                <div className="py-3 flex items-center justify-between gap-4">
+                  <dt className="text-[14px] text-muted">Invoice no.</dt>
+                  <dd className="text-right">
+                    <DetailValue field={receipt.invoice_number} />
+                  </dd>
                 </div>
-              </section>
-
-              {/* Tampering card */}
-              <section className="rs-card p-6 sm:p-7" aria-labelledby="tampering-heading">
-                <div className="flex items-center justify-between gap-3">
-                  <h2 id="tampering-heading" className="text-[16px] font-bold">
-                    Image review
-                  </h2>
-                  <StatusPill label={tamperingBadge.label} tone={tamperingBadge.tone} />
+                <div className="py-3 flex items-center justify-between gap-4">
+                  <dt className="text-[14px] text-muted">Date</dt>
+                  <dd className="text-right">
+                    <DetailValue field={receipt.date} formatter={formatReceiptDate} />
+                  </dd>
                 </div>
-
-                {indicators.length > 0 ? (
-                  <ul className="mt-4 space-y-2.5">
-                    {indicators.map((indicator, idx) => (
-                      <li
-                        key={idx}
-                        className="rounded-[8px] border border-border bg-surface-secondary px-3.5 py-2.5 flex items-center justify-between gap-3 flex-wrap"
-                      >
-                        <span className="text-[14px]">{indicator.description}</span>
-                        {indicator.confidence !== null &&
-                          indicator.confidence !== undefined && (
-                            <span className="text-[12px] font-semibold text-text-secondary whitespace-nowrap">
-                              Score: {indicator.confidence}
-                            </span>
-                          )}
-                      </li>
-                    ))}
-                  </ul>
-                ) : (
-                  <p className="mt-3 text-[14px] text-text-secondary">
-                    {tampering.status === 'CLEAR'
-                      ? 'No visual anomalies flagged.'
-                      : 'Image check was not available for this receipt.'}
-                  </p>
-                )}
-              </section>
-
-              {/* Details card */}
-              <section className="rs-card p-6 sm:p-7" aria-labelledby="details-heading">
-                <h2 id="details-heading" className="text-[16px] font-bold">
-                  Details
-                </h2>
-                <dl className="mt-3 divide-y divide-border">
-                  <div className="py-3 flex items-center justify-between gap-4">
-                    <dt className="text-[14px] text-text-secondary">Merchant</dt>
-                    <dd className="text-right">
-                      <DetailValue field={receipt.merchant} />
-                    </dd>
-                  </div>
-                  <div className="py-3 flex items-center justify-between gap-4">
-                    <dt className="text-[14px] text-text-secondary">Invoice no.</dt>
-                    <dd className="text-right">
-                      <DetailValue field={receipt.invoice_number} />
-                    </dd>
-                  </div>
-                  <div className="py-3 flex items-center justify-between gap-4">
-                    <dt className="text-[14px] text-text-secondary">Date</dt>
-                    <dd className="text-right">
-                      <DetailValue field={receipt.date} formatter={formatReceiptDate} />
-                    </dd>
-                  </div>
-                  <div className="py-3 flex items-center justify-between gap-4">
-                    <dt className="text-[14px] text-text-secondary">Subtotal</dt>
-                    <dd className="text-right">
-                      <DetailValue field={receipt.subtotal} formatter={formatCurrency} />
-                    </dd>
-                  </div>
-                  <div className="py-3 flex items-center justify-between gap-4">
-                    <dt className="text-[14px] text-text-secondary">Tax</dt>
-                    <dd className="text-right">
-                      <DetailValue field={receipt.tax} formatter={formatCurrency} />
-                    </dd>
-                  </div>
-                  <div className="py-3 flex items-center justify-between gap-4">
-                    <dt className="text-[14px] text-text-secondary">Total</dt>
-                    <dd className="text-right">
-                      <DetailValue field={receipt.total} formatter={formatCurrency} />
-                    </dd>
-                  </div>
-                </dl>
-              </section>
-            </div>
+                <div className="py-3 flex items-center justify-between gap-4">
+                  <dt className="text-[14px] text-muted">Subtotal</dt>
+                  <dd className="text-right">
+                    <DetailValue field={receipt.subtotal} formatter={formatCurrency} />
+                  </dd>
+                </div>
+                <div className="py-3 flex items-center justify-between gap-4">
+                  <dt className="text-[14px] text-muted">Tax</dt>
+                  <dd className="text-right">
+                    <DetailValue field={receipt.tax} formatter={formatCurrency} />
+                  </dd>
+                </div>
+                <div className="py-3 flex items-center justify-between gap-4">
+                  <dt className="text-[14px] text-muted">Total</dt>
+                  <dd className="text-right">
+                    <DetailValue field={receipt.total} formatter={formatCurrency} />
+                  </dd>
+                </div>
+              </dl>
+            </section>
           </div>
         </div>
-      </main>
-    </div>
+      </div>
+    </AppShell>
   );
 }

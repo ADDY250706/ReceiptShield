@@ -1,13 +1,41 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
-import { Camera, FileText, Loader2, Trash2, Upload } from 'lucide-react';
-import AppNavbar from '../components/AppNavbar';
+import { Camera, FileText, Loader2, Receipt, Trash2, Upload } from 'lucide-react';
+import AppShell from '../components/AppShell';
 import StatusPill from '../components/StatusPill';
 import ErrorBanner from '../components/ErrorBanner';
 import { analyzeReceipt, getReceipts, MAX_FILE_MB, validateReceiptFile } from '../services/api';
 import { getRiskLevelBadge } from '../utils/statusMappings';
 import { formatReceiptDate, getFieldInfo } from '../utils/formatters';
 import { useToast } from '../context/ToastContext';
+
+function getFriendlyUploadError(err) {
+  switch (err?.code) {
+    case 'UNSUPPORTED_TYPE':
+    case 'FILE_TOO_LARGE':
+    case 'EMPTY_OR_CORRUPTED':
+    case 'NO_FILE':
+      return {
+        title: 'File could not be accepted',
+        message: err.message,
+      };
+    case 'RATE_LIMITED':
+      return {
+        title: 'Too many uploads',
+        message: 'Please wait a moment before submitting another receipt.',
+      };
+    case 'SERVICE_UNAVAILABLE':
+      return {
+        title: 'Verification temporarily unavailable',
+        message: 'We could not reach the verification service right now. Please try again.',
+      };
+    default:
+      return {
+        title: 'Receipt check could not finish',
+        message: 'Something interrupted the verification. Please try again.',
+      };
+  }
+}
 
 export default function UploadPage() {
   const navigate = useNavigate();
@@ -23,19 +51,18 @@ export default function UploadPage() {
 
   const [recentReceipts, setRecentReceipts] = useState([]);
   const [loadingRecent, setLoadingRecent] = useState(true);
-  const [recentError, setRecentError] = useState('');
+  const [recentError, setRecentError] = useState(false);
 
   const loadRecent = useCallback(async () => {
     setLoadingRecent(true);
-    setRecentError('');
+    setRecentError(false);
     try {
       const items = await getReceipts();
-      setRecentReceipts(items.slice(0, 3));
+      setRecentReceipts(items.slice(0, 4));
     } catch (err) {
+      console.error('Failed to load recent receipts:', err);
       setRecentReceipts([]);
-      setRecentError(
-        err?.message || 'Service unavailable. Unable to load recent receipts.'
-      );
+      setRecentError(true);
     } finally {
       setLoadingRecent(false);
     }
@@ -62,12 +89,13 @@ export default function UploadPage() {
       setPreviewUrl(isImage ? URL.createObjectURL(file) : '');
       setSelectedFile(file);
     } catch (err) {
+      console.error('File validation failed:', err);
       if (previewUrl) URL.revokeObjectURL(previewUrl);
       setPreviewUrl('');
       setSelectedFile(null);
-      const msg = err?.message || 'Unsupported or unreadable file.';
-      setError({ title: 'Invalid receipt file', message: msg });
-      showToast(msg, 'error');
+      const friendly = getFriendlyUploadError(err);
+      setError(friendly);
+      showToast(friendly.message, 'error');
     }
   }
 
@@ -90,21 +118,14 @@ export default function UploadPage() {
       const result = await analyzeReceipt(selectedFile, {
         onStatusChange: (nextStatus) => setProcessingStatus(nextStatus),
       });
-      showToast('Receipt analysis complete.');
+      showToast('Receipt checked successfully.');
       navigate(`/receipts/${result.receipt_id}`);
     } catch (err) {
+      console.error('Receipt upload failed:', err);
       setProcessingStatus('FAILED');
-      const msg =
-        err?.message ||
-        'We could not complete the receipt check right now. Please try again.';
-      setError({
-        title:
-          err?.code === 'SERVICE_UNAVAILABLE'
-            ? 'Service unavailable'
-            : 'Could not verify receipt',
-        message: msg,
-      });
-      showToast(msg, 'error');
+      const friendly = getFriendlyUploadError(err);
+      setError(friendly);
+      showToast(friendly.message, 'error');
     }
   }
 
@@ -126,231 +147,251 @@ export default function UploadPage() {
     }
   }
 
+  function handleDropZoneKeyDown(e) {
+    if (e.key === 'Enter' || e.key === ' ') {
+      e.preventDefault();
+      fileInputRef.current?.click();
+    }
+  }
+
   const isAnalyzing = processingStatus === 'UPLOADED' || processingStatus === 'PROCESSING';
 
   return (
-    <div className="min-h-screen flex flex-col bg-background text-text-primary">
-      <AppNavbar />
-
-      <main className="flex-1">
-        <div className="max-w-[820px] mx-auto px-5 sm:px-8 py-10 sm:py-12">
-          <h1 className="text-[28px] sm:text-[32px] font-bold tracking-[-0.02em]">
-            Upload a receipt
-          </h1>
-          <p className="mt-1.5 text-[15px] text-text-secondary">
-            We&apos;ll check it in a few seconds.
-          </p>
-
-          {/* Upload / Preview / Analyzing / Error area */}
-          {error ? (
-            <div className="mt-7">
-              <ErrorBanner
-                title={error.title}
-                message={error.message}
-                onRetry={clearSelectedFile}
+    <AppShell
+      title="Upload a receipt"
+      subtitle="We'll check totals, duplicates and image integrity in seconds."
+    >
+      <div className="max-w-[820px] space-y-7">
+        {/* Drop zone / Preview / Progress / Error */}
+        {error ? (
+          <ErrorBanner
+            title={error.title}
+            message={error.message}
+            onRetry={selectedFile ? handleUploadSubmit : clearSelectedFile}
+          />
+        ) : isAnalyzing ? (
+          <div
+            className="rs-card px-6 py-16 text-center"
+            role="status"
+            aria-live="polite"
+          >
+            <div className="mx-auto h-14 w-14 rounded-full bg-active-nav-bg text-active-nav-text flex items-center justify-center">
+              <Loader2 className="h-6 w-6 animate-spin" aria-hidden="true" />
+            </div>
+            <p className="mt-4 text-[17px] font-bold text-ink">
+              Checking your receipt…
+            </p>
+            <p className="mt-1.5 text-[14px] text-muted">
+              {processingStatus === 'UPLOADED'
+                ? 'Sending your file securely.'
+                : 'Extracting details and running verification checks.'}
+            </p>
+            <div className="mt-6 max-w-[260px] mx-auto h-2 rounded-full bg-soft overflow-hidden">
+              <div
+                className={`h-full rounded-full bg-primary transition-all duration-200 ${
+                  processingStatus === 'UPLOADED' ? 'w-1/3' : 'w-3/4'
+                }`}
               />
             </div>
-          ) : isAnalyzing ? (
-            <div
-              className="mt-7 rs-card px-6 py-16 text-center"
-              role="status"
-              aria-live="polite"
-            >
-              <div className="mx-auto h-14 w-14 rounded-full bg-accent-background text-accent-foreground border border-border flex items-center justify-center">
-                <Loader2 className="h-6 w-6 animate-spin" aria-hidden="true" />
+          </div>
+        ) : selectedFile ? (
+          <div className="rs-card p-6 sm:p-7">
+            <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4 pb-5 border-b border-line">
+              <div className="min-w-0">
+                <p className="text-[16px] font-bold text-ink truncate">
+                  {selectedFile.name}
+                </p>
+                <p className="mt-0.5 text-[13px] text-muted">
+                  {(selectedFile.size / (1024 * 1024)).toFixed(2)} MB
+                </p>
               </div>
-              <p className="mt-4 text-[17px] font-bold">Analyzing receipt</p>
-              <p className="mt-1 text-[14px] text-text-secondary">
-                {processingStatus === 'UPLOADED'
-                  ? 'Uploading your file...'
-                  : 'Checking details and totals...'}
-              </p>
+              <button
+                type="button"
+                onClick={clearSelectedFile}
+                className="rs-btn-secondary !py-2 !px-3.5 text-[13px]"
+              >
+                <Trash2 className="h-4 w-4" aria-hidden="true" />
+                Remove file
+              </button>
             </div>
-          ) : selectedFile ? (
-            <div className="mt-7 rs-card p-6 sm:p-7">
-              <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4 pb-5 border-b border-border">
-                <div className="min-w-0">
-                  <p className="text-[16px] font-bold truncate">{selectedFile.name}</p>
-                  <p className="mt-0.5 text-[13px] text-text-secondary">
-                    {(selectedFile.size / (1024 * 1024)).toFixed(2)} MB
+
+            <div className="mt-5 rounded-[14px] border border-line bg-soft p-4 flex items-center justify-center">
+              {previewUrl ? (
+                <img
+                  src={previewUrl}
+                  alt="Selected receipt preview"
+                  className="max-h-[360px] w-auto rounded-[10px] object-contain"
+                />
+              ) : (
+                <div className="py-10 flex flex-col items-center text-center">
+                  <FileText className="h-10 w-10 text-primary" aria-hidden="true" />
+                  <p className="mt-2 text-[14px] font-medium text-ink">
+                    PDF ready to verify
                   </p>
                 </div>
-                <button
-                  type="button"
-                  onClick={clearSelectedFile}
-                  className="rs-btn-secondary !py-2 !px-3.5 text-[13px]"
-                >
-                  <Trash2 className="h-4 w-4" aria-hidden="true" />
-                  Remove file
-                </button>
-              </div>
+              )}
+            </div>
 
-              <div className="mt-5 rounded-[10px] border border-border bg-surface-secondary p-4 flex items-center justify-center">
-                {previewUrl ? (
-                  <img
-                    src={previewUrl}
-                    alt="Selected receipt preview"
-                    className="max-h-[360px] w-auto rounded-[8px] object-contain"
-                  />
-                ) : (
-                  <div className="py-10 flex flex-col items-center text-center">
-                    <FileText
-                      className="h-10 w-10 text-accent-hover dark:text-accent"
-                      aria-hidden="true"
-                    />
-                    <p className="mt-2 text-[14px] font-medium">PDF ready to verify</p>
-                  </div>
-                )}
-              </div>
+            <div className="mt-6 flex justify-end">
+              <button
+                type="button"
+                onClick={handleUploadSubmit}
+                className="rs-btn-primary w-full sm:w-auto"
+              >
+                Check receipt
+              </button>
+            </div>
+          </div>
+        ) : (
+          <div
+            role="button"
+            tabIndex={0}
+            aria-label={`Drag a receipt here or press Enter to choose a JPG, PNG, or PDF file up to ${MAX_FILE_MB} MB`}
+            onKeyDown={handleDropZoneKeyDown}
+            onDragOver={(e) => {
+              e.preventDefault();
+              setDragActive(true);
+            }}
+            onDragLeave={() => setDragActive(false)}
+            onDrop={handleDrop}
+            className={`border-2 border-dashed rounded-[20px] px-6 py-16 sm:py-20 text-center transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary cursor-pointer ${
+              dragActive
+                ? 'border-primary bg-active-nav-bg/50'
+                : 'border-line bg-card hover:bg-soft/40'
+            }`}
+          >
+            <div className="mx-auto h-14 w-14 rounded-full bg-soft text-primary flex items-center justify-center">
+              <Upload className="h-6 w-6" aria-hidden="true" />
+            </div>
 
-              <div className="mt-6 flex justify-end">
-                <button
-                  type="button"
-                  onClick={handleUploadSubmit}
-                  className="rs-btn-primary w-full sm:w-auto"
-                >
-                  Analyze receipt
-                </button>
+            <p className="mt-4 text-[18px] font-bold text-ink">Drag a receipt here</p>
+            <p className="mt-1.5 text-[14px] text-muted">
+              JPG, PNG or PDF · Up to {MAX_FILE_MB} MB
+            </p>
+
+            <label htmlFor="receipt-file-input" className="sr-only">
+              Choose a receipt file (JPG, PNG, or PDF)
+            </label>
+            <input
+              ref={fileInputRef}
+              id="receipt-file-input"
+              type="file"
+              accept=".jpg,.jpeg,.png,.pdf,image/jpeg,image/png,application/pdf"
+              onChange={handleFileChange}
+              className="sr-only"
+            />
+
+            <label htmlFor="receipt-camera-input" className="sr-only">
+              Take a photo of a receipt
+            </label>
+            <input
+              ref={cameraInputRef}
+              id="receipt-camera-input"
+              type="file"
+              accept="image/*"
+              capture="environment"
+              onChange={handleFileChange}
+              className="sr-only"
+            />
+
+            <div className="mt-6 flex flex-wrap items-center justify-center gap-3">
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  fileInputRef.current?.click();
+                }}
+                className="rs-btn-primary"
+              >
+                Choose file
+              </button>
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  cameraInputRef.current?.click();
+                }}
+                className="rs-btn-secondary sm:hidden"
+              >
+                <Camera className="h-4 w-4" aria-hidden="true" />
+                Take photo
+              </button>
+            </div>
+          </div>
+        )}
+
+        {/* Recent uploads card */}
+        <section className="rs-card p-6 sm:p-7" aria-labelledby="recent-heading">
+          <div className="flex items-center justify-between gap-3">
+            <h2 id="recent-heading" className="text-[16px] font-bold text-ink">
+              Recent
+            </h2>
+            <Link
+              to="/receipts"
+              className="text-[13px] font-semibold text-primary dark:text-active-nav-text hover:underline rounded px-1 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary"
+            >
+              View all
+            </Link>
+          </div>
+
+          {loadingRecent ? (
+            <div className="mt-4 space-y-3" aria-label="Loading recent receipts">
+              {[1, 2, 3].map((row) => (
+                <div
+                  key={row}
+                  className="h-10 rounded-[12px] bg-soft animate-pulse"
+                />
+              ))}
+            </div>
+          ) : recentError ? (
+            <div className="mt-4">
+              <ErrorBanner
+                title="Unable to load recent receipts"
+                message="We could not reach the verification service right now."
+                onRetry={loadRecent}
+              />
+            </div>
+          ) : recentReceipts.length === 0 ? (
+            <div className="mt-5 py-6 text-center rounded-[14px] bg-soft/50 border border-line px-4">
+              <div className="mx-auto h-10 w-10 rounded-full bg-card border border-line text-muted flex items-center justify-center">
+                <Receipt className="h-5 w-5" aria-hidden="true" />
               </div>
+              <p className="mt-3 text-[14px] font-semibold text-ink">No receipts yet</p>
+              <p className="mt-1 text-[13px] text-muted">
+                Upload your first receipt above to view recent verification results here.
+              </p>
             </div>
           ) : (
-            <div
-              onDragOver={(e) => {
-                e.preventDefault();
-                setDragActive(true);
-              }}
-              onDragLeave={() => setDragActive(false)}
-              onDrop={handleDrop}
-              className={`mt-7 border-2 border-dashed rounded-[12px] px-6 py-16 sm:py-20 text-center transition-colors duration-150 ${
-                dragActive
-                  ? 'border-accent bg-accent-background/50'
-                  : 'border-input-border bg-surface'
-              }`}
-            >
-              <div className="mx-auto h-14 w-14 rounded-full bg-accent-background text-accent-foreground border border-border flex items-center justify-center">
-                <Upload className="h-6 w-6" aria-hidden="true" />
-              </div>
-
-              <p className="mt-4 text-[17px] font-bold">Drag a receipt here</p>
-              <p className="mt-1 text-[14px] text-text-secondary">
-                JPG, PNG or PDF · Up to {MAX_FILE_MB} MB
-              </p>
-
-              <label htmlFor="receipt-file-input" className="sr-only">
-                Choose a receipt file (JPG, PNG, or PDF)
-              </label>
-              <input
-                ref={fileInputRef}
-                id="receipt-file-input"
-                type="file"
-                accept=".jpg,.jpeg,.png,.pdf,image/jpeg,image/png,application/pdf"
-                onChange={handleFileChange}
-                className="sr-only"
-              />
-
-              <label htmlFor="receipt-camera-input" className="sr-only">
-                Take a photo of a receipt
-              </label>
-              <input
-                ref={cameraInputRef}
-                id="receipt-camera-input"
-                type="file"
-                accept="image/*"
-                capture="environment"
-                onChange={handleFileChange}
-                className="sr-only"
-              />
-
-              <div className="mt-5 flex flex-wrap items-center justify-center gap-3">
-                <button
-                  type="button"
-                  onClick={() => fileInputRef.current?.click()}
-                  className="rs-btn-primary"
-                >
-                  Choose file
-                </button>
-                <button
-                  type="button"
-                  onClick={() => cameraInputRef.current?.click()}
-                  className="rs-btn-secondary sm:hidden"
-                >
-                  <Camera className="h-4 w-4" aria-hidden="true" />
-                  Take photo
-                </button>
-              </div>
-            </div>
+            <ul className="mt-3 divide-y divide-line">
+              {recentReceipts.map((item) => {
+                const badge = getRiskLevelBadge(item.risk?.level);
+                const merchantName =
+                  item.merchant ?? getFieldInfo(item.receipt?.merchant).value;
+                const rawDate = item.date ?? getFieldInfo(item.receipt?.date).value;
+                const dateLabel = formatReceiptDate(rawDate) || '—';
+                return (
+                  <li key={item.receipt_id}>
+                    <Link
+                      to={`/receipts/${item.receipt_id}`}
+                      className="py-3.5 grid grid-cols-[1fr_auto_auto] sm:grid-cols-3 items-center gap-3 hover:bg-soft -mx-3 px-3 rounded-[12px] transition-colors duration-150"
+                    >
+                      <span className="text-[14px] font-semibold text-ink truncate min-w-0">
+                        {merchantName || 'Not found'}
+                      </span>
+                      <span className="text-[13px] text-muted sm:text-center whitespace-nowrap">
+                        {dateLabel}
+                      </span>
+                      <span className="justify-self-end">
+                        <StatusPill label={badge.label} tone={badge.tone} showDot />
+                      </span>
+                    </Link>
+                  </li>
+                );
+              })}
+            </ul>
           )}
-
-          {/* Recent list */}
-          <section className="mt-7 rs-card p-7 sm:p-8" aria-labelledby="recent-heading">
-            <div className="flex items-center justify-between gap-3">
-              <h2 id="recent-heading" className="text-[16px] font-bold">
-                Recent
-              </h2>
-              <Link
-                to="/receipts"
-                className="text-[13px] font-semibold text-accent-hover dark:text-accent hover:underline"
-              >
-                View all
-              </Link>
-            </div>
-
-            {loadingRecent ? (
-              <div className="mt-4 space-y-3" aria-label="Loading recent receipts">
-                {[1, 2, 3].map((row) => (
-                  <div
-                    key={row}
-                    className="h-9 rounded-[8px] bg-surface-secondary animate-pulse"
-                  />
-                ))}
-              </div>
-            ) : recentError ? (
-              <div className="mt-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3 rounded-[10px] border border-border bg-surface-secondary p-4">
-                <p className="text-[14px] text-text-secondary">{recentError}</p>
-                <button
-                  type="button"
-                  onClick={loadRecent}
-                  className="rs-btn-secondary !py-2 !px-3.5 text-[13px] shrink-0"
-                >
-                  Retry
-                </button>
-              </div>
-            ) : recentReceipts.length === 0 ? (
-              <p className="mt-4 text-[14px] text-text-secondary">
-                No receipts yet. Upload a receipt above to start verification.
-              </p>
-            ) : (
-              <ul className="mt-3 divide-y divide-border">
-                {recentReceipts.map((item) => {
-                  const badge = getRiskLevelBadge(item.risk?.level);
-                  const merchantName =
-                    item.merchant ?? getFieldInfo(item.receipt?.merchant).value;
-                  const rawDate = item.date ?? getFieldInfo(item.receipt?.date).value;
-                  const dateLabel = formatReceiptDate(rawDate) || '—';
-                  return (
-                    <li key={item.receipt_id}>
-                      <Link
-                        to={`/receipts/${item.receipt_id}`}
-                        className="py-3.5 grid grid-cols-[1fr_auto_auto] sm:grid-cols-3 items-center gap-3 hover:bg-hover-background -mx-3 px-3 rounded-[8px] transition-colors duration-150"
-                      >
-                        <span className="text-[14px] font-semibold truncate min-w-0">
-                          {merchantName || 'Not found'}
-                        </span>
-                        <span className="text-[13px] text-text-secondary sm:text-center whitespace-nowrap">
-                          {dateLabel}
-                        </span>
-                        <span className="justify-self-end">
-                          <StatusPill label={badge.label} tone={badge.tone} />
-                        </span>
-                      </Link>
-                    </li>
-                  );
-                })}
-              </ul>
-            )}
-          </section>
-        </div>
-      </main>
-    </div>
+        </section>
+      </div>
+    </AppShell>
   );
 }

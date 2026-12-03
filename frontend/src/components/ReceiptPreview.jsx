@@ -36,12 +36,13 @@ export default function ReceiptPreview({ receiptId, pages = [], suspiciousRegion
         URL.revokeObjectURL(result.objectUrl);
       }
     } catch (err) {
+      console.error('Failed to load receipt preview:', err);
       if (active) {
         setBlobState({
           url: '',
           contentType: '',
           loading: false,
-          error: err?.message || 'Could not load the receipt preview.',
+          error: 'We could not display this receipt preview right now.',
         });
       }
     }
@@ -78,8 +79,8 @@ export default function ReceiptPreview({ receiptId, pages = [], suspiciousRegion
   return (
     <div className="rs-card p-6">
       {normalizedPages.length > 1 && (
-        <div className="mb-4 flex items-center justify-between gap-3 border-b border-border pb-3">
-          <div className="inline-flex items-center gap-2 text-[14px] font-medium text-text-secondary">
+        <div className="mb-4 flex items-center justify-between gap-3 border-b border-line pb-3">
+          <div className="inline-flex items-center gap-2 text-[14px] font-medium text-muted">
             <FileText className="h-4 w-4" aria-hidden="true" />
             <span>
               Page {activePage} of {normalizedPages.length}
@@ -94,7 +95,7 @@ export default function ReceiptPreview({ receiptId, pages = [], suspiciousRegion
                 setActivePage((p) => Math.max(1, p - 1));
               }}
               aria-label="Previous page"
-              className="inline-flex h-8 w-8 items-center justify-center rounded-[8px] border border-input-border bg-surface text-text-primary hover:bg-hover-background disabled:opacity-40 transition-colors duration-150"
+              className="inline-flex h-8 w-8 items-center justify-center rounded-[12px] border border-line bg-card text-ink hover:bg-soft disabled:opacity-40 transition-colors duration-150"
             >
               <ChevronLeft className="h-4 w-4" aria-hidden="true" />
             </button>
@@ -107,10 +108,10 @@ export default function ReceiptPreview({ receiptId, pages = [], suspiciousRegion
                   setActivePage(pg.page);
                 }}
                 aria-current={pg.page === activePage ? 'true' : undefined}
-                className={`h-8 min-w-[32px] px-2.5 rounded-[8px] text-[13px] font-semibold transition-colors duration-150 ${
+                className={`h-8 min-w-[32px] px-2.5 rounded-[12px] text-[13px] font-semibold transition-colors duration-150 ${
                   pg.page === activePage
-                    ? 'bg-primary text-primary-foreground'
-                    : 'bg-surface border border-input-border text-text-primary hover:bg-hover-background'
+                    ? 'bg-primary text-white'
+                    : 'bg-card border border-line text-ink hover:bg-soft'
                 }`}
               >
                 {pg.page}
@@ -124,7 +125,7 @@ export default function ReceiptPreview({ receiptId, pages = [], suspiciousRegion
                 setActivePage((p) => Math.min(normalizedPages.length, p + 1));
               }}
               aria-label="Next page"
-              className="inline-flex h-8 w-8 items-center justify-center rounded-[8px] border border-input-border bg-surface text-text-primary hover:bg-hover-background disabled:opacity-40 transition-colors duration-150"
+              className="inline-flex h-8 w-8 items-center justify-center rounded-[12px] border border-line bg-card text-ink hover:bg-soft disabled:opacity-40 transition-colors duration-150"
             >
               <ChevronRight className="h-4 w-4" aria-hidden="true" />
             </button>
@@ -132,23 +133,23 @@ export default function ReceiptPreview({ receiptId, pages = [], suspiciousRegion
         </div>
       )}
 
-      <div className="relative w-full overflow-hidden rounded-[10px] border border-border bg-surface-secondary">
+      <div className="relative w-full overflow-hidden rounded-[14px] border border-line bg-soft">
         {blobState.loading ? (
           <div className="aspect-[5/7] w-full p-6 flex flex-col justify-between animate-pulse">
             <div className="space-y-3">
-              <div className="h-5 w-40 mx-auto rounded bg-border" />
-              <div className="h-3 w-28 mx-auto rounded bg-border" />
+              <div className="h-5 w-40 mx-auto rounded-full bg-border" />
+              <div className="h-3 w-28 mx-auto rounded-full bg-border" />
             </div>
             <div className="space-y-3">
-              <div className="h-4 w-full rounded bg-border" />
-              <div className="h-4 w-5/6 rounded bg-border" />
-              <div className="h-4 w-4/6 rounded bg-border" />
+              <div className="h-4 w-full rounded-full bg-border" />
+              <div className="h-4 w-5/6 rounded-full bg-border" />
+              <div className="h-4 w-4/6 rounded-full bg-border" />
             </div>
-            <div className="h-6 w-32 ml-auto rounded bg-border" />
+            <div className="h-6 w-32 ml-auto rounded-full bg-border" />
           </div>
         ) : blobState.error ? (
           <div className="aspect-[5/7] w-full flex flex-col items-center justify-center p-6 text-center">
-            <p className="text-[14px] text-text-secondary">{blobState.error}</p>
+            <p className="text-[14px] text-muted">{blobState.error}</p>
             <button
               type="button"
               onClick={loadPreview}
@@ -165,7 +166,7 @@ export default function ReceiptPreview({ receiptId, pages = [], suspiciousRegion
             aria-label={`Uploaded PDF receipt page ${activePage}`}
             className="w-full h-[540px]"
           >
-            <div className="p-6 text-center text-[14px] text-text-secondary">
+            <div className="p-6 text-center text-[14px] text-muted">
               PDF preview is not supported in this browser. Use Download report to view the document.
             </div>
           </object>
@@ -189,6 +190,7 @@ export default function ReceiptPreview({ receiptId, pages = [], suspiciousRegion
             const widthPct = Math.max(0, Math.min(100 - leftPct, ((x2 - x1) / pageWidth) * 100));
             const heightPct = Math.max(0, Math.min(100 - topPct, ((y2 - y1) / pageHeight) * 100));
             const isActive = hoveredIdx === idx;
+            const reasonText = region.reason || region.explanation || 'Flagged region';
 
             return (
               <div
@@ -208,15 +210,15 @@ export default function ReceiptPreview({ receiptId, pages = [], suspiciousRegion
                   onFocus={() => setHoveredIdx(idx)}
                   onBlur={() => setHoveredIdx(null)}
                   onClick={() => setHoveredIdx((curr) => (curr === idx ? null : idx))}
-                  aria-label={region.reason || 'Flagged region'}
-                  className="h-full w-full rounded-[6px] border-2 border-[#D97706] bg-[#D97706]/20 hover:bg-[#D97706]/30 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus-ring transition-colors duration-150 cursor-pointer"
+                  aria-label={reasonText}
+                  className="h-full w-full rounded-[6px] border-2 border-[var(--dot-red)] bg-[var(--dot-red)]/15 hover:bg-[var(--dot-red)]/25 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary transition-colors duration-150 cursor-pointer"
                 />
-                {isActive && region.reason && (
+                {isActive && reasonText && (
                   <div
                     role="tooltip"
-                    className="absolute z-20 bottom-full right-0 mb-2 w-60 max-w-[80vw] rounded-[8px] bg-[#17233B] px-3 py-2 text-[12px] leading-[17px] font-medium text-[#F8FAFC] shadow-lg pointer-events-none border border-[#2B374B]"
+                    className="absolute z-20 bottom-full right-0 mb-2 w-60 max-w-[80vw] rounded-[12px] bg-ink px-3 py-2 text-[12px] leading-[17px] font-medium text-card shadow-lg pointer-events-none"
                   >
-                    {region.reason}
+                    {reasonText}
                   </div>
                 )}
               </div>
@@ -225,8 +227,8 @@ export default function ReceiptPreview({ receiptId, pages = [], suspiciousRegion
       </div>
 
       {pageRegions.length > 0 && (
-        <p className="mt-3 text-[13px] text-text-secondary">
-          Hover or select the highlighted area to view why it was flagged.
+        <p className="mt-3 text-[13px] text-muted">
+          Hover or select a red-outlined area to inspect why it was flagged.
         </p>
       )}
     </div>

@@ -1,11 +1,17 @@
-// Canonical status-to-pill mappings (semantic verification colors independent of brand theme)
+// Canonical status-to-pill mappings (never uses brand gradient)
 
 export const PILL_TONES = {
-  green: 'bg-[var(--status-pass-bg)] text-[var(--status-pass-text)]',
-  amber: 'bg-[var(--status-review-bg)] text-[var(--status-review-text)]',
-  red: 'bg-[var(--status-high-bg)] text-[var(--status-high-text)]',
-  neutral: 'bg-[var(--status-neutral-bg)] text-[var(--status-neutral-text)]',
-  info: 'bg-[var(--status-info-bg)] text-[var(--status-info-text)]',
+  green: 'bg-[var(--success-bg)] text-[var(--success-text)]',
+  amber: 'bg-[var(--warning-bg)] text-[var(--warning-text)]',
+  red: 'bg-[var(--danger-bg)] text-[var(--danger-text)]',
+  neutral: 'bg-[var(--neutral-bg)] text-[var(--neutral-text)]',
+};
+
+export const DOT_COLORS = {
+  green: 'bg-[var(--dot-green)]',
+  amber: 'bg-[var(--dot-amber)]',
+  red: 'bg-[var(--dot-red)]',
+  neutral: 'bg-[var(--dot-neutral)]',
 };
 
 export function getCheckStatusBadge(status) {

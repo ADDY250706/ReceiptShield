@@ -5,6 +5,12 @@ import ThemeToggle from '../components/ThemeToggle';
 import { useAuth } from '../context/AuthContext';
 import { useToast } from '../context/ToastContext';
 
+const RIGHT_CHIPS = [
+  { label: 'Receipt verified', dotClass: 'bg-[var(--dot-green)]' },
+  { label: 'Duplicate caught', dotClass: 'bg-[var(--dot-amber)]' },
+  { label: 'Edit detected', dotClass: 'bg-[var(--dot-red)]' },
+];
+
 export default function LoginPage() {
   const navigate = useNavigate();
   const location = useLocation();
@@ -22,10 +28,14 @@ export default function LoginPage() {
   } = useAuth();
 
   const [mode, setMode] = useState('signin'); // 'signin' | 'signup' | 'reset'
+  const [name, setName] = useState('');
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
+  const [rememberMe, setRememberMe] = useState(true);
   const [submitting, setSubmitting] = useState(false);
-  const [errorMessage, setErrorMessage] = useState('');
+
+  const [fieldErrors, setFieldErrors] = useState({ name: '', email: '', password: '' });
+  const [formError, setFormError] = useState('');
   const [infoMessage, setInfoMessage] = useState('');
 
   const destination = location.state?.from?.pathname || '/upload';
@@ -38,37 +48,61 @@ export default function LoginPage() {
 
   function switchMode(nextMode) {
     setMode(nextMode);
-    setErrorMessage('');
+    setFieldErrors({ name: '', email: '', password: '' });
+    setFormError('');
     setInfoMessage('');
     clearAuthNotice();
   }
 
+  function validateFields() {
+    const errors = { name: '', email: '', password: '' };
+    const trimmedEmail = email.trim();
+
+    if (mode === 'signup' && !name.trim()) {
+      errors.name = 'Please enter your name.';
+    }
+    if (!trimmedEmail) {
+      errors.email = 'Please enter your work email.';
+    } else if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(trimmedEmail)) {
+      errors.email = 'Enter a valid email address.';
+    }
+    if (mode !== 'reset') {
+      if (!password) {
+        errors.password = 'Please enter your password.';
+      } else if (mode === 'signup' && password.length < 6) {
+        errors.password = 'Password must be at least 6 characters.';
+      }
+    }
+
+    setFieldErrors(errors);
+    return !errors.name && !errors.email && !errors.password;
+  }
+
   async function handleGoogleLogin() {
-    setErrorMessage('');
+    setFormError('');
     setInfoMessage('');
     setSubmitting(true);
     try {
       await signInWithGoogle();
     } catch (err) {
-      setErrorMessage(err?.message || 'Unable to sign in with Google.');
+      console.error('Google sign-in error:', err);
+      setFormError(err?.message || 'Unable to sign in with Google.');
     } finally {
       setSubmitting(false);
     }
   }
 
+  function handleAppleLoginNotice() {
+    setFormError('');
+    setInfoMessage('Apple sign-in is not enabled in this workspace. Please continue with Google or email.');
+  }
+
   async function handleSubmit(e) {
     e.preventDefault();
-    setErrorMessage('');
+    setFormError('');
     setInfoMessage('');
 
-    if (!email.trim()) {
-      setErrorMessage('Please enter your email address.');
-      return;
-    }
-    if (mode !== 'reset' && !password) {
-      setErrorMessage('Please enter your password.');
-      return;
-    }
+    if (!validateFields()) return;
 
     setSubmitting(true);
     try {
@@ -83,7 +117,8 @@ export default function LoginPage() {
         showToast('Password reset email sent.');
       }
     } catch (err) {
-      setErrorMessage(err?.message || 'Unable to complete your request.');
+      console.error('Authentication error:', err);
+      setFormError(err?.message || 'Unable to complete your request.');
     } finally {
       setSubmitting(false);
     }
@@ -98,48 +133,30 @@ export default function LoginPage() {
 
   const subtitle =
     mode === 'signup'
-      ? 'Sign up to start verifying receipts.'
+      ? 'Create your account to start verifying receipts.'
       : mode === 'reset'
-      ? 'Enter your email and we will send a reset link.'
-      : 'Log in to your account.';
+      ? 'Enter your work email and we will send a reset link.'
+      : 'Sign in to your account to continue.';
 
   return (
-    <div className="min-h-screen grid grid-cols-1 lg:grid-cols-2 bg-background">
-      {/* Left deep navy panel */}
-      <aside className="bg-[#17233B] dark:bg-[#111B2E] border-b lg:border-b-0 lg:border-r border-[#2B374B] text-[#F8FAFC] px-7 py-8 sm:px-12 sm:py-10 flex flex-col justify-between min-h-[210px] lg:min-h-screen">
+    <div className="min-h-screen grid grid-cols-1 min-[900px]:grid-cols-2 bg-bg text-ink">
+      {/* Left column: Auth form */}
+      <div className="flex flex-col justify-between px-6 py-7 sm:px-12 sm:py-9">
         <div className="flex items-center justify-between gap-4">
-          <Logo to="/" dark />
-          <div className="lg:hidden">
-            <ThemeToggle onDarkSurface />
-          </div>
-        </div>
-
-        <div className="my-10 lg:my-0">
-          <span className="inline-block h-0.5 w-10 bg-[#D6B36A] mb-5" aria-hidden="true" />
-          <h1 className="text-[30px] sm:text-[42px] font-bold leading-[1.15] tracking-[-0.025em] max-w-[380px] text-[#F8FAFC]">
-            Know every receipt is real.
-          </h1>
-        </div>
-
-        <p className="text-[13px] text-[#94A3B8]">© 2026 ReceiptShield</p>
-      </aside>
-
-      {/* Right form panel */}
-      <main className="relative flex items-center justify-center px-6 py-12 sm:px-12 bg-background">
-        <div className="hidden lg:block absolute top-8 right-10">
+          <Logo to="/" />
           <ThemeToggle />
         </div>
 
-        <div className="w-full max-w-[400px] rs-card p-7 sm:p-8">
-          <h2 className="text-[26px] font-bold tracking-[-0.02em] text-text-primary">
+        <main className="my-10 w-full max-w-[400px] mx-auto">
+          <h1 className="text-[36px] sm:text-[42px] font-extrabold leading-[1.1] tracking-[-0.03em] text-ink">
             {heading}
-          </h2>
-          <p className="mt-1.5 text-[15px] text-text-secondary">{subtitle}</p>
+          </h1>
+          <p className="mt-2.5 text-[15px] text-muted">{subtitle}</p>
 
           {!isConfigured && (
             <div
               role="alert"
-              className="mt-5 rounded-[8px] border border-[var(--status-review-accent)]/40 bg-[var(--status-review-bg)] px-4 py-3 text-[13px] text-[var(--status-review-text)]"
+              className="mt-5 rounded-[14px] border border-[var(--dot-amber)]/35 bg-[var(--warning-bg)] px-4 py-3 text-[13px] text-[var(--warning-text)]"
             >
               Sign-in is not configured in this environment. Add Firebase configuration variables to continue.
             </div>
@@ -148,52 +165,62 @@ export default function LoginPage() {
           {authNotice && (
             <div
               role="status"
-              className="mt-5 rounded-[8px] border border-border bg-surface-secondary px-4 py-3 text-[13px] text-text-primary"
+              className="mt-5 rounded-[14px] border border-line bg-soft px-4 py-3 text-[13px] text-ink"
             >
               {authNotice}
             </div>
           )}
 
-          {errorMessage && (
+          {formError && (
             <div
               role="alert"
-              className="mt-5 rounded-[8px] border border-[var(--status-high-accent)]/40 bg-[var(--status-high-bg)] px-4 py-3 text-[13px] text-[var(--status-high-text)]"
+              className="mt-5 rounded-[14px] border border-[var(--dot-red)]/35 bg-[var(--danger-bg)] px-4 py-3 text-[13px] text-[var(--danger-text)]"
             >
-              {errorMessage}
+              {formError}
             </div>
           )}
 
           {infoMessage && (
             <div
               role="status"
-              className="mt-5 rounded-[8px] border border-[var(--status-pass-accent)]/40 bg-[var(--status-pass-bg)] px-4 py-3 text-[13px] text-[var(--status-pass-text)]"
+              className="mt-5 rounded-[14px] border border-[var(--dot-green)]/35 bg-[var(--success-bg)] px-4 py-3 text-[13px] text-[var(--success-text)]"
             >
               {infoMessage}
             </div>
           )}
 
-          {mode !== 'reset' && (
-            <>
-              <button
-                type="button"
-                disabled={submitting || !isConfigured}
-                onClick={handleGoogleLogin}
-                className="mt-7 w-full rs-btn-secondary"
-              >
-                Continue with Google
-              </button>
+          <form onSubmit={handleSubmit} noValidate className="mt-7 space-y-4">
+            {mode === 'signup' && (
+              <div>
+                <label htmlFor="signup-name" className="block text-[14px] font-medium text-ink">
+                  Name
+                </label>
+                <input
+                  id="signup-name"
+                  type="text"
+                  autoComplete="name"
+                  placeholder="Alex Morgan"
+                  value={name}
+                  onChange={(e) => {
+                    setName(e.target.value);
+                    if (fieldErrors.name) setFieldErrors((prev) => ({ ...prev, name: '' }));
+                  }}
+                  aria-invalid={Boolean(fieldErrors.name)}
+                  aria-describedby={fieldErrors.name ? 'signup-name-error' : undefined}
+                  disabled={!isConfigured}
+                  className="mt-1.5 rs-input"
+                />
+                {fieldErrors.name && (
+                  <p id="signup-name-error" className="mt-1.5 text-[12px] text-[var(--danger-text)]">
+                    {fieldErrors.name}
+                  </p>
+                )}
+              </div>
+            )}
 
-              <div className="my-5 text-center text-[13px] text-text-muted">or</div>
-            </>
-          )}
-
-          <form onSubmit={handleSubmit} className={`space-y-4 ${mode === 'reset' ? 'mt-7' : ''}`}>
             <div>
-              <label
-                htmlFor="login-email"
-                className="block text-[14px] font-medium text-text-primary"
-              >
-                Email
+              <label htmlFor="login-email" className="block text-[14px] font-medium text-ink">
+                Work email
               </label>
               <input
                 id="login-email"
@@ -201,69 +228,124 @@ export default function LoginPage() {
                 autoComplete="email"
                 placeholder="you@company.com"
                 value={email}
-                onChange={(e) => setEmail(e.target.value)}
+                onChange={(e) => {
+                  setEmail(e.target.value);
+                  if (fieldErrors.email) setFieldErrors((prev) => ({ ...prev, email: '' }));
+                }}
+                aria-invalid={Boolean(fieldErrors.email)}
+                aria-describedby={fieldErrors.email ? 'login-email-error' : undefined}
                 disabled={!isConfigured}
                 className="mt-1.5 rs-input"
               />
+              {fieldErrors.email && (
+                <p id="login-email-error" className="mt-1.5 text-[12px] text-[var(--danger-text)]">
+                  {fieldErrors.email}
+                </p>
+              )}
             </div>
 
             {mode !== 'reset' && (
               <div>
-                <div className="flex items-center justify-between gap-2">
-                  <label
-                    htmlFor="login-password"
-                    className="block text-[14px] font-medium text-text-primary"
-                  >
-                    Password
-                  </label>
-                  {mode === 'signin' && (
-                    <button
-                      type="button"
-                      onClick={() => switchMode('reset')}
-                      className="text-[13px] font-medium text-accent-hover dark:text-accent hover:underline"
-                    >
-                      Forgot password?
-                    </button>
-                  )}
-                </div>
+                <label htmlFor="login-password" className="block text-[14px] font-medium text-ink">
+                  Password
+                </label>
                 <input
                   id="login-password"
                   type="password"
                   autoComplete={mode === 'signup' ? 'new-password' : 'current-password'}
                   placeholder="Enter password"
                   value={password}
-                  onChange={(e) => setPassword(e.target.value)}
+                  onChange={(e) => {
+                    setPassword(e.target.value);
+                    if (fieldErrors.password) setFieldErrors((prev) => ({ ...prev, password: '' }));
+                  }}
+                  aria-invalid={Boolean(fieldErrors.password)}
+                  aria-describedby={fieldErrors.password ? 'login-password-error' : undefined}
                   disabled={!isConfigured}
                   className="mt-1.5 rs-input"
                 />
+                {fieldErrors.password && (
+                  <p id="login-password-error" className="mt-1.5 text-[12px] text-[var(--danger-text)]">
+                    {fieldErrors.password}
+                  </p>
+                )}
+              </div>
+            )}
+
+            {mode === 'signin' && (
+              <div className="flex items-center justify-between gap-3 pt-0.5">
+                <label className="inline-flex items-center gap-2 text-[13px] text-muted cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={rememberMe}
+                    onChange={(e) => setRememberMe(e.target.checked)}
+                    className="h-4 w-4 rounded border-line accent-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary"
+                  />
+                  <span>Remember me</span>
+                </label>
+
+                <button
+                  type="button"
+                  onClick={() => switchMode('reset')}
+                  className="text-[13px] font-semibold text-primary dark:text-active-nav-text hover:underline rounded px-1 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary"
+                >
+                  Forgot password?
+                </button>
               </div>
             )}
 
             <button
               type="submit"
               disabled={submitting || !isConfigured}
-              className="mt-2 w-full rs-btn-primary"
+              className="w-full rs-btn-primary !rounded-[14px] !py-3"
             >
               {submitting
-                ? 'Please wait...'
-                : mode === 'signup'
-                ? 'Create account'
+                ? 'Please wait…'
                 : mode === 'reset'
                 ? 'Send reset email'
-                : 'Log in'}
+                : 'Continue'}
             </button>
           </form>
 
-          <div className="mt-6 text-center text-[14px] text-text-secondary">
+          {mode !== 'reset' && (
+            <>
+              <div className="my-5 flex items-center gap-3 text-[12px] text-muted">
+                <span className="h-px flex-1 bg-line" aria-hidden="true" />
+                <span>or</span>
+                <span className="h-px flex-1 bg-line" aria-hidden="true" />
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <button
+                  type="button"
+                  disabled={submitting || !isConfigured}
+                  onClick={handleGoogleLogin}
+                  className="rs-btn-secondary !rounded-[14px] !py-2.5 text-[14px]"
+                >
+                  Google
+                </button>
+                <button
+                  type="button"
+                  disabled={submitting}
+                  onClick={handleAppleLoginNotice}
+                  className="rs-btn-secondary !rounded-[14px] !py-2.5 text-[14px]"
+                >
+                  Apple
+                </button>
+              </div>
+            </>
+          )}
+
+          <div className="mt-6 text-center text-[14px] text-muted">
             {mode === 'signin' ? (
               <p>
-                New here?{' '}
+                Don&apos;t have an account?{' '}
                 <button
                   type="button"
                   onClick={() => switchMode('signup')}
-                  className="font-semibold text-accent-hover dark:text-accent hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus-ring rounded"
+                  className="font-semibold text-primary dark:text-active-nav-text hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary rounded px-1"
                 >
-                  Create an account
+                  Sign up
                 </button>
               </p>
             ) : (
@@ -272,25 +354,76 @@ export default function LoginPage() {
                 <button
                   type="button"
                   onClick={() => switchMode('signin')}
-                  className="font-semibold text-accent-hover dark:text-accent hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus-ring rounded"
+                  className="font-semibold text-primary dark:text-active-nav-text hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary rounded px-1"
                 >
-                  Log in
+                  Sign in
                 </button>
               </p>
             )}
           </div>
+        </main>
 
-          <p className="mt-6 text-center text-[12px] text-text-muted">
-            <Link to="/privacy" className="hover:underline">
+        <div className="flex items-center justify-between text-[12px] text-muted">
+          <span>© 2026 ReceiptShield</span>
+          <div className="flex items-center gap-3">
+            <Link to="/privacy" className="hover:text-ink transition-colors duration-150">
               Privacy
-            </Link>{' '}
-            ·{' '}
-            <Link to="/terms" className="hover:underline">
+            </Link>
+            <span aria-hidden="true">·</span>
+            <Link to="/terms" className="hover:text-ink transition-colors duration-150">
               Terms
             </Link>
-          </p>
+          </div>
         </div>
-      </main>
+      </div>
+
+      {/* Right column: Soft-surface panel hidden below 900px */}
+      <aside
+        className="hidden min-[900px]:flex p-5"
+        aria-label="Verification highlights"
+      >
+        <div className="relative w-full rounded-[20px] bg-soft border border-line p-10 flex flex-col justify-between overflow-hidden">
+          <div className="hero-editorial-grid absolute inset-0 pointer-events-none" aria-hidden="true" />
+
+          <div className="relative flex flex-wrap gap-3">
+            {RIGHT_CHIPS.map((chip) => (
+              <span
+                key={chip.label}
+                className="inline-flex items-center gap-2 rounded-full border border-line bg-card px-4 py-2 shadow-card text-[13px] font-semibold text-ink"
+              >
+                <span className={`h-2 w-2 rounded-full ${chip.dotClass}`} aria-hidden="true" />
+                {chip.label}
+              </span>
+            ))}
+          </div>
+
+          <div className="relative my-auto py-10 max-w-[340px] mx-auto w-full">
+            <div className="rs-card shadow-hero p-7">
+              <div className="space-y-3">
+                <div className="h-3 w-28 rounded-full bg-ink/20" />
+                <div className="h-2.5 w-full rounded-full bg-ink/12" />
+                <div className="h-2.5 w-4/5 rounded-full bg-ink/12" />
+                <div className="h-2.5 w-3/4 rounded-full bg-ink/12" />
+              </div>
+              <div className="mt-5 pt-4 border-t border-dashed border-line flex items-center justify-between">
+                <span className="text-[12px] font-mono uppercase tracking-wider text-muted">
+                  Review status
+                </span>
+                <span className="inline-flex items-center gap-1.5 rounded-full bg-[var(--success-bg)] text-[var(--success-text)] px-3 py-1 text-[12px] font-semibold">
+                  <span className="h-2 w-2 rounded-full bg-[var(--dot-green)]" aria-hidden="true" />
+                  Verified
+                </span>
+              </div>
+            </div>
+          </div>
+
+          <div className="relative">
+            <p className="text-[34px] xl:text-[40px] font-extrabold leading-[1.12] tracking-[-0.03em] text-ink max-w-[380px]">
+              Know every receipt is <span className="brand-gradient-text">real.</span>
+            </p>
+          </div>
+        </div>
+      </aside>
     </div>
   );
 }

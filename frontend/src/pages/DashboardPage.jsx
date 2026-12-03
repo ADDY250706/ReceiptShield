@@ -1,13 +1,22 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
-import { ChevronLeft, ChevronRight, Search } from 'lucide-react';
-import AppNavbar from '../components/AppNavbar';
+import {
+  AlertTriangle,
+  CheckCircle2,
+  ChevronLeft,
+  ChevronRight,
+  FileCheck2,
+  Receipt,
+  Search,
+  ShieldAlert,
+} from 'lucide-react';
+import AppShell from '../components/AppShell';
 import StatusPill from '../components/StatusPill';
 import ErrorBanner from '../components/ErrorBanner';
 import DashboardCharts from '../components/DashboardCharts';
 import { getDashboardStats, getReceipts } from '../services/api';
 import { formatCurrency, formatReceiptDate, getFieldInfo } from '../utils/formatters';
-import { getRiskLevelBadge } from '../utils/statusMappings';
+import { DOT_COLORS, getRiskLevelBadge } from '../utils/statusMappings';
 
 const PAGE_SIZE = 10;
 
@@ -27,6 +36,34 @@ function computeStatusCounts(receiptList) {
     needs_review: review,
     high_risk: high,
   };
+}
+
+function deriveRecentActivity(receipts) {
+  return receipts.slice(0, 5).map((item) => {
+    const level = item?.risk?.level;
+    const merchant = item.merchant ?? getFieldInfo(item.receipt?.merchant).value ?? 'Receipt';
+    const rawDate = item.date ?? getFieldInfo(item.receipt?.date).value;
+    const dateText = formatReceiptDate(rawDate) || 'Recently checked';
+
+    let label = 'Receipt verified';
+    let dot = DOT_COLORS.green;
+
+    if (level === 'HIGH_RISK') {
+      label = 'Duplicate or high risk';
+      dot = DOT_COLORS.red;
+    } else if (level === 'REVIEW_REQUIRED') {
+      label = 'Flagged for review';
+      dot = DOT_COLORS.amber;
+    }
+
+    return {
+      id: item.receipt_id,
+      label,
+      merchant,
+      dateText,
+      dot,
+    };
+  });
 }
 
 export default function DashboardPage() {
@@ -55,18 +92,15 @@ export default function DashboardPage() {
       try {
         const statsRes = await getDashboardStats();
         setStats(statsRes);
-      } catch {
-        // Fallback: plain status counts from GET /api/receipts if /api/dashboard/stats is unavailable
+      } catch (statsErr) {
+        console.error('Failed to load dashboard stats, counting receipt statuses:', statsErr);
         setStats(computeStatusCounts(receiptsRes));
       }
     } catch (err) {
+      console.error('Failed to load dashboard receipts:', err);
       setError({
-        title:
-          err?.code === 'SERVICE_UNAVAILABLE'
-            ? 'Service unavailable'
-            : 'Unable to load receipts',
-        message:
-          err?.message || 'Service unavailable. Unable to load receipt history.',
+        title: 'Unable to load receipts',
+        message: 'We could not reach the verification service right now. Please try again.',
       });
     } finally {
       setLoading(false);
@@ -98,8 +132,7 @@ export default function DashboardPage() {
   const filteredAndSorted = useMemo(() => {
     const query = searchQuery.trim().toLowerCase();
     const filtered = normalizedRows.filter((row) => {
-      const matchesRisk =
-        riskFilter === 'ALL' || row.risk?.level === riskFilter;
+      const matchesRisk = riskFilter === 'ALL' || row.risk?.level === riskFilter;
       if (!matchesRisk) return false;
       if (!query) return true;
       return (
@@ -138,241 +171,297 @@ export default function DashboardPage() {
   }, [searchQuery, riskFilter, sortBy]);
 
   const statCards = [
-    { label: 'Checked', value: stats.checked ?? 0 },
-    { label: 'Low risk', value: stats.low_risk ?? 0 },
-    { label: 'Needs review', value: stats.needs_review ?? 0 },
-    { label: 'High risk', value: stats.high_risk ?? 0 },
+    {
+      label: 'Checked',
+      value: stats.checked ?? 0,
+      icon: FileCheck2,
+      tileClass: 'bg-active-nav-bg text-active-nav-text',
+    },
+    {
+      label: 'Low risk',
+      value: stats.low_risk ?? 0,
+      icon: CheckCircle2,
+      tileClass: 'bg-[var(--success-bg)] text-[var(--success-text)]',
+    },
+    {
+      label: 'Needs review',
+      value: stats.needs_review ?? 0,
+      icon: AlertTriangle,
+      tileClass: 'bg-[var(--warning-bg)] text-[var(--warning-text)]',
+    },
+    {
+      label: 'High risk',
+      value: stats.high_risk ?? 0,
+      icon: ShieldAlert,
+      tileClass: 'bg-[var(--danger-bg)] text-[var(--danger-text)]',
+    },
   ];
 
+  const activityItems = useMemo(() => deriveRecentActivity(receipts), [receipts]);
+
+  // Show right activity rail only when loading or when real activity items exist (never fake data)
+  const rightRail =
+    loading ? (
+      <div className="rs-card p-6 space-y-4">
+        <div className="h-4 w-32 rounded-full bg-soft animate-pulse" />
+        {[1, 2, 3].map((idx) => (
+          <div key={idx} className="h-12 rounded-[12px] bg-soft animate-pulse" />
+        ))}
+      </div>
+    ) : activityItems.length > 0 ? (
+      <div className="rs-card p-6">
+        <h2 className="text-[15px] font-bold text-ink">Recent activity</h2>
+        <ul className="mt-4 space-y-4">
+          {activityItems.map((entry) => (
+            <li key={entry.id}>
+              <Link
+                to={`/receipts/${entry.id}`}
+                className="flex items-start gap-3 rounded-[12px] -mx-2 px-2 py-1.5 hover:bg-soft transition-colors duration-150"
+              >
+                <span
+                  className={`mt-1.5 h-2 w-2 rounded-full shrink-0 ${entry.dot}`}
+                  aria-hidden="true"
+                />
+                <div className="min-w-0 flex-1">
+                  <p className="text-[13px] font-semibold text-ink">{entry.label}</p>
+                  <p className="text-[12px] text-muted truncate">
+                    {entry.merchant} · {entry.dateText}
+                  </p>
+                </div>
+              </Link>
+            </li>
+          ))}
+        </ul>
+      </div>
+    ) : null;
+
   return (
-    <div className="min-h-screen flex flex-col bg-background text-text-primary">
-      <AppNavbar />
-
-      <main className="flex-1">
-        <div className="max-w-[1200px] mx-auto px-5 sm:px-8 py-9 sm:py-11">
-          <div className="flex items-center justify-between gap-4 flex-wrap">
-            <h1 className="text-[28px] sm:text-[32px] font-bold tracking-[-0.02em]">
-              Receipts
-            </h1>
-            <Link to="/upload" className="rs-btn-primary">
-              Upload receipt
-            </Link>
-          </div>
-
-          {/* Summary count cards */}
-          <div className="mt-7 grid grid-cols-2 lg:grid-cols-4 gap-5">
-            {statCards.map((card) => (
-              <div key={card.label} className="rs-card p-6 sm:p-7">
-                <p className="text-[14px] font-medium text-text-secondary">
-                  {card.label}
-                </p>
+    <AppShell
+      title="Receipts"
+      subtitle="Review extracted receipts and verification statuses."
+      rightRail={rightRail}
+    >
+      <div className="space-y-6">
+        {/* 4 Summary count cards (skeletons while loading, never "—") */}
+        <div className="grid grid-cols-2 xl:grid-cols-4 gap-4 sm:gap-5">
+          {statCards.map((card) => {
+            const Icon = card.icon;
+            return (
+              <div key={card.label} className="rs-card p-5 sm:p-6">
+                <div className="flex items-center justify-between gap-3">
+                  <p className="text-[13px] font-medium text-muted">{card.label}</p>
+                  <span
+                    className={`h-9 w-9 rounded-[10px] flex items-center justify-center shrink-0 ${card.tileClass}`}
+                  >
+                    <Icon className="h-4 w-4" aria-hidden="true" />
+                  </span>
+                </div>
                 {loading ? (
-                  <div className="mt-2 h-8 w-16 rounded bg-surface-secondary animate-pulse" />
+                  <div className="mt-3 h-8 w-16 rounded-full bg-soft animate-pulse" />
                 ) : (
-                  <p className="mt-2 text-[28px] sm:text-[32px] font-bold tracking-[-0.02em]">
-                    {error ? '—' : card.value}
+                  <p className="mt-3 text-[28px] sm:text-[32px] font-extrabold tracking-[-0.025em] text-ink">
+                    {error ? 0 : card.value}
                   </p>
                 )}
               </div>
-            ))}
-          </div>
-
-          {error ? (
-            <div className="mt-6">
-              <ErrorBanner
-                title={error.title}
-                message={error.message}
-                onRetry={loadDashboard}
-              />
-            </div>
-          ) : loading ? (
-            <div className="mt-6 space-y-5">
-              <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
-                <div className="rs-card p-6 h-[290px] animate-pulse" />
-                <div className="rs-card p-6 h-[290px] animate-pulse" />
-              </div>
-              <div className="rs-card p-6 h-[260px] animate-pulse" />
-            </div>
-          ) : receipts.length === 0 ? (
-            <div className="mt-6 rs-card p-10 text-center">
-              <h2 className="text-[18px] font-bold">No receipts yet</h2>
-              <p className="mt-1.5 text-[14px] text-text-secondary">
-                Upload your first receipt to run verification checks.
-              </p>
-              <div className="mt-5">
-                <Link to="/upload" className="rs-btn-primary">
-                  Upload receipt
-                </Link>
-              </div>
-            </div>
-          ) : (
-            <>
-              {/* Real data visualizations */}
-              <div className="mt-6">
-                <DashboardCharts stats={stats} receipts={receipts} />
-              </div>
-
-              {/* Search, filter, sort bar */}
-              <div className="mt-6 rs-card p-4 sm:p-5 flex flex-col md:flex-row gap-3">
-                <div className="relative flex-1">
-                  <Search
-                    className="h-4 w-4 text-text-muted absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none"
-                    aria-hidden="true"
-                  />
-                  <label htmlFor="receipt-search" className="sr-only">
-                    Search by merchant or invoice number
-                  </label>
-                  <input
-                    id="receipt-search"
-                    type="search"
-                    value={searchQuery}
-                    onChange={(e) => setSearchQuery(e.target.value)}
-                    placeholder="Search merchant or invoice number..."
-                    className="rs-input !pl-10"
-                  />
-                </div>
-
-                <div className="flex flex-wrap sm:flex-nowrap gap-3">
-                  <div>
-                    <label htmlFor="risk-filter" className="sr-only">
-                      Filter by risk level
-                    </label>
-                    <select
-                      id="risk-filter"
-                      value={riskFilter}
-                      onChange={(e) => setRiskFilter(e.target.value)}
-                      className="rs-input !w-auto min-w-[150px]"
-                    >
-                      <option value="ALL">All statuses</option>
-                      <option value="LOW_RISK">Low risk</option>
-                      <option value="REVIEW_REQUIRED">Needs review</option>
-                      <option value="HIGH_RISK">High risk</option>
-                    </select>
-                  </div>
-
-                  <div>
-                    <label htmlFor="sort-order" className="sr-only">
-                      Sort receipts
-                    </label>
-                    <select
-                      id="sort-order"
-                      value={sortBy}
-                      onChange={(e) => setSortBy(e.target.value)}
-                      className="rs-input !w-auto min-w-[165px]"
-                    >
-                      <option value="date_desc">Date (newest)</option>
-                      <option value="date_asc">Date (oldest)</option>
-                      <option value="total_desc">Total (highest)</option>
-                      <option value="total_asc">Total (lowest)</option>
-                    </select>
-                  </div>
-                </div>
-              </div>
-
-              {/* History table */}
-              {filteredAndSorted.length === 0 ? (
-                <div className="mt-5 rs-card p-8 text-center">
-                  <h2 className="text-[17px] font-bold">No matching receipts</h2>
-                  <p className="mt-1 text-[14px] text-text-secondary">
-                    Try adjusting your search or filter.
-                  </p>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setSearchQuery('');
-                      setRiskFilter('ALL');
-                    }}
-                    className="mt-4 rs-btn-secondary !py-2 !px-4 text-[13px]"
-                  >
-                    Clear filters
-                  </button>
-                </div>
-              ) : (
-                <div className="mt-5 rs-card overflow-hidden">
-                  <div
-                    className="overflow-x-auto"
-                    tabIndex={0}
-                    role="region"
-                    aria-label="Receipt history"
-                  >
-                    <table className="w-full min-w-[520px] border-collapse text-left">
-                      <thead>
-                        <tr className="border-b border-border text-[12px] font-semibold uppercase tracking-[0.04em] text-text-secondary">
-                          <th className="px-4 sm:px-6 py-4">Merchant</th>
-                          <th className="px-4 sm:px-6 py-4">Date</th>
-                          <th className="px-4 sm:px-6 py-4">Total</th>
-                          <th className="px-4 sm:px-6 py-4 text-right">Status</th>
-                        </tr>
-                      </thead>
-                      <tbody className="divide-y divide-border text-[14px]">
-                        {pageRows.map((row) => {
-                          const badge = getRiskLevelBadge(row.risk?.level);
-                          return (
-                            <tr
-                              key={row.receipt_id}
-                              onClick={() => navigate(`/receipts/${row.receipt_id}`)}
-                              className="hover:bg-hover-background cursor-pointer transition-colors duration-150"
-                            >
-                              <td className="px-4 sm:px-6 py-4 font-semibold whitespace-nowrap">
-                                <Link
-                                  to={`/receipts/${row.receipt_id}`}
-                                  onClick={(e) => e.stopPropagation()}
-                                  className="hover:text-accent-hover dark:hover:text-accent focus-visible:outline-none focus-visible:underline"
-                                >
-                                  {row.merchant || 'Not found'}
-                                </Link>
-                              </td>
-                              <td className="px-4 sm:px-6 py-4 text-text-secondary whitespace-nowrap">
-                                {formatReceiptDate(row.date) || 'Not found'}
-                              </td>
-                              <td className="px-4 sm:px-6 py-4 text-text-secondary whitespace-nowrap">
-                                {formatCurrency(row.total) || 'Not found'}
-                              </td>
-                              <td className="px-4 sm:px-6 py-4 text-right whitespace-nowrap">
-                                <StatusPill label={badge.label} tone={badge.tone} />
-                              </td>
-                            </tr>
-                          );
-                        })}
-                      </tbody>
-                    </table>
-                  </div>
-
-                  {totalPages > 1 && (
-                    <div className="border-t border-border px-4 sm:px-6 py-3.5 flex items-center justify-between gap-3 text-[13px] text-text-secondary">
-                      <span>
-                        Page {safePage} of {totalPages}
-                      </span>
-                      <div className="inline-flex items-center gap-2">
-                        <button
-                          type="button"
-                          disabled={safePage <= 1}
-                          onClick={() => setCurrentPage((p) => Math.max(1, p - 1))}
-                          aria-label="Previous page"
-                          className="rs-btn-secondary !py-1.5 !px-3 text-[13px]"
-                        >
-                          <ChevronLeft className="h-4 w-4" aria-hidden="true" />
-                          Previous
-                        </button>
-                        <button
-                          type="button"
-                          disabled={safePage >= totalPages}
-                          onClick={() => setCurrentPage((p) => Math.min(totalPages, p + 1))}
-                          aria-label="Next page"
-                          className="rs-btn-secondary !py-1.5 !px-3 text-[13px]"
-                        >
-                          Next
-                          <ChevronRight className="h-4 w-4" aria-hidden="true" />
-                        </button>
-                      </div>
-                    </div>
-                  )}
-                </div>
-              )}
-            </>
-          )}
+            );
+          })}
         </div>
-      </main>
-    </div>
+
+        {error ? (
+          <ErrorBanner
+            title={error.title}
+            message={error.message}
+            onRetry={loadDashboard}
+          />
+        ) : loading ? (
+          <div className="space-y-5">
+            <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+              <div className="rs-card p-6 h-[290px] animate-pulse" />
+              <div className="rs-card p-6 h-[290px] animate-pulse" />
+            </div>
+            <div className="rs-card p-6 h-[260px] animate-pulse" />
+          </div>
+        ) : receipts.length === 0 ? (
+          <div className="rs-card p-10 text-center">
+            <div className="mx-auto h-12 w-12 rounded-full bg-soft text-primary flex items-center justify-center">
+              <Receipt className="h-6 w-6" aria-hidden="true" />
+            </div>
+            <h2 className="mt-4 text-[18px] font-bold text-ink">No receipts yet</h2>
+            <p className="mt-1.5 text-[14px] text-muted">
+              Upload your first receipt to run totals, duplicate, and image integrity checks.
+            </p>
+            <div className="mt-6">
+              <Link to="/upload" className="rs-btn-primary">
+                Upload your first receipt
+              </Link>
+            </div>
+          </div>
+        ) : (
+          <>
+            {/* Charts */}
+            <DashboardCharts stats={stats} receipts={receipts} />
+
+            {/* Search, filter, sort bar */}
+            <div className="rs-card p-4 sm:p-5 flex flex-col md:flex-row gap-3">
+              <div className="relative flex-1">
+                <Search
+                  className="h-4 w-4 text-muted absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none"
+                  aria-hidden="true"
+                />
+                <label htmlFor="receipt-search" className="sr-only">
+                  Search by merchant or invoice number
+                </label>
+                <input
+                  id="receipt-search"
+                  type="search"
+                  value={searchQuery}
+                  onChange={(e) => setSearchQuery(e.target.value)}
+                  placeholder="Search merchant or invoice number..."
+                  className="rs-input !pl-10"
+                />
+              </div>
+
+              <div className="flex flex-wrap sm:flex-nowrap gap-3">
+                <div>
+                  <label htmlFor="risk-filter" className="sr-only">
+                    Filter by status
+                  </label>
+                  <select
+                    id="risk-filter"
+                    value={riskFilter}
+                    onChange={(e) => setRiskFilter(e.target.value)}
+                    className="rs-input !w-auto min-w-[150px]"
+                  >
+                    <option value="ALL">All statuses</option>
+                    <option value="LOW_RISK">Low risk</option>
+                    <option value="REVIEW_REQUIRED">Needs review</option>
+                    <option value="HIGH_RISK">High risk</option>
+                  </select>
+                </div>
+
+                <div>
+                  <label htmlFor="sort-order" className="sr-only">
+                    Sort receipts
+                  </label>
+                  <select
+                    id="sort-order"
+                    value={sortBy}
+                    onChange={(e) => setSortBy(e.target.value)}
+                    className="rs-input !w-auto min-w-[165px]"
+                  >
+                    <option value="date_desc">Date (newest)</option>
+                    <option value="date_asc">Date (oldest)</option>
+                    <option value="total_desc">Amount (highest)</option>
+                    <option value="total_asc">Amount (lowest)</option>
+                  </select>
+                </div>
+              </div>
+            </div>
+
+            {/* History table */}
+            {filteredAndSorted.length === 0 ? (
+              <div className="rs-card p-8 text-center">
+                <h2 className="text-[17px] font-bold text-ink">No matching receipts</h2>
+                <p className="mt-1 text-[14px] text-muted">
+                  Try adjusting your search or status filter.
+                </p>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSearchQuery('');
+                    setRiskFilter('ALL');
+                  }}
+                  className="mt-4 rs-btn-secondary !py-2 !px-4 text-[13px]"
+                >
+                  Clear filters
+                </button>
+              </div>
+            ) : (
+              <div className="rs-card overflow-hidden">
+                <div
+                  className="overflow-x-auto"
+                  tabIndex={0}
+                  role="region"
+                  aria-label="Receipt history"
+                >
+                  <table className="w-full min-w-[520px] border-collapse text-left">
+                    <thead>
+                      <tr className="border-b border-line text-[12px] font-semibold uppercase tracking-[0.04em] text-muted">
+                        <th className="px-5 sm:px-6 py-4">Merchant</th>
+                        <th className="px-5 sm:px-6 py-4">Amount</th>
+                        <th className="px-5 sm:px-6 py-4">Date</th>
+                        <th className="px-5 sm:px-6 py-4 text-right">Status</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-line text-[14px]">
+                      {pageRows.map((row) => {
+                        const badge = getRiskLevelBadge(row.risk?.level);
+                        return (
+                          <tr
+                            key={row.receipt_id}
+                            onClick={() => navigate(`/receipts/${row.receipt_id}`)}
+                            className="hover:bg-soft/60 cursor-pointer transition-colors duration-150"
+                          >
+                            <td className="px-5 sm:px-6 py-4 font-semibold text-ink whitespace-nowrap">
+                              <Link
+                                to={`/receipts/${row.receipt_id}`}
+                                onClick={(e) => e.stopPropagation()}
+                                className="hover:text-primary focus-visible:outline-none focus-visible:underline"
+                              >
+                                {row.merchant || 'Not found'}
+                              </Link>
+                            </td>
+                            <td className="px-5 sm:px-6 py-4 text-ink font-medium whitespace-nowrap">
+                              {formatCurrency(row.total) || 'Not found'}
+                            </td>
+                            <td className="px-5 sm:px-6 py-4 text-muted whitespace-nowrap">
+                              {formatReceiptDate(row.date) || 'Not found'}
+                            </td>
+                            <td className="px-5 sm:px-6 py-4 text-right whitespace-nowrap">
+                              <StatusPill label={badge.label} tone={badge.tone} showDot />
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+
+                {totalPages > 1 && (
+                  <div className="border-t border-line px-5 sm:px-6 py-3.5 flex items-center justify-between gap-3 text-[13px] text-muted">
+                    <span>
+                      Page {safePage} of {totalPages}
+                    </span>
+                    <div className="inline-flex items-center gap-2">
+                      <button
+                        type="button"
+                        disabled={safePage <= 1}
+                        onClick={() => setCurrentPage((p) => Math.max(1, p - 1))}
+                        aria-label="Previous page"
+                        className="rs-btn-secondary !py-1.5 !px-3 text-[13px]"
+                      >
+                        <ChevronLeft className="h-4 w-4" aria-hidden="true" />
+                        Previous
+                      </button>
+                      <button
+                        type="button"
+                        disabled={safePage >= totalPages}
+                        onClick={() => setCurrentPage((p) => Math.min(totalPages, p + 1))}
+                        aria-label="Next page"
+                        className="rs-btn-secondary !py-1.5 !px-3 text-[13px]"
+                      >
+                        Next
+                        <ChevronRight className="h-4 w-4" aria-hidden="true" />
+                      </button>
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
+          </>
+        )}
+      </div>
+    </AppShell>
   );
 }
