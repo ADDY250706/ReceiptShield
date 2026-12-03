@@ -32,20 +32,20 @@ export function ToastProvider({ children }) {
             <div
               key={toast.id}
               role="status"
-              className={`pointer-events-auto flex items-center gap-3 rounded-[10px] border px-4 py-3 shadow-lg text-[14px] font-medium transition-colors duration-150 ${
+              className={`pointer-events-auto flex items-center gap-3 rounded-[16px] border px-4 py-3 shadow-lg text-[14px] font-medium transition-colors duration-150 ${
                 isError
-                  ? 'bg-[var(--status-high-bg)] border-[var(--status-high-accent)]/40 text-[var(--status-high-text)]'
-                  : 'bg-surface border-border text-text-primary'
+                  ? 'bg-[var(--danger-bg)] border-[var(--dot-red)]/35 text-[var(--danger-text)]'
+                  : 'bg-card border-line text-ink'
               }`}
             >
               {isError ? (
                 <AlertCircle
-                  className="h-4 w-4 shrink-0 text-[var(--status-high-accent)]"
+                  className="h-4 w-4 shrink-0 text-[var(--dot-red)]"
                   aria-hidden="true"
                 />
               ) : (
                 <CheckCircle2
-                  className="h-4 w-4 shrink-0 text-[var(--status-pass-accent)]"
+                  className="h-4 w-4 shrink-0 text-[var(--dot-green)]"
                   aria-hidden="true"
                 />
               )}
@@ -54,7 +54,7 @@ export function ToastProvider({ children }) {
                 type="button"
                 onClick={() => removeToast(toast.id)}
                 aria-label="Dismiss notification"
-                className="rounded-[6px] p-1 hover:bg-hover-background transition-colors duration-150"
+                className="rounded-full p-1 hover:bg-soft transition-colors duration-150"
               >
                 <X className="h-4 w-4" aria-hidden="true" />
               </button>

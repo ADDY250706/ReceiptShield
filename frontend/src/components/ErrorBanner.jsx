@@ -4,19 +4,19 @@ export default function ErrorBanner({ title, message, onRetry }) {
   return (
     <div
       role="alert"
-      className="rs-card p-6 border-[var(--status-high-accent)]/35 bg-[var(--status-high-bg)] text-[var(--status-high-text)]"
+      className="rounded-[20px] border border-[var(--dot-red)]/30 bg-[var(--danger-bg)] p-6 text-[var(--danger-text)] transition-colors duration-150"
     >
       <div className="flex items-start gap-3.5">
-        <div className="mt-0.5 flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-[var(--status-high-accent)]/15 text-[var(--status-high-text)]">
+        <div className="mt-0.5 flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-card/60 text-[var(--danger-text)]">
           <AlertCircle className="h-5 w-5" aria-hidden="true" />
         </div>
         <div className="flex-1 min-w-0">
           {title && (
-            <h2 className="text-[16px] font-semibold text-[var(--status-high-text)]">
+            <h2 className="text-[16px] font-semibold text-[var(--danger-text)]">
               {title}
             </h2>
           )}
-          <p className="mt-1 text-[14px] leading-[20px] text-[var(--status-high-text)]">
+          <p className="mt-1 text-[14px] leading-[20px] text-[var(--danger-text)]">
             {message}
           </p>
           {onRetry && (

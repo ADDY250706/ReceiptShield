@@ -50,7 +50,7 @@ export default function UserMenu({ onAfterLogout }) {
         aria-haspopup="menu"
         aria-label="Open account menu"
         title={email || displayName}
-        className="inline-flex h-9 w-9 items-center justify-center rounded-full bg-accent-background text-accent-foreground border border-border text-[14px] font-bold transition-colors duration-150 hover:opacity-90 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus-ring"
+        className="inline-flex h-9 w-9 items-center justify-center rounded-full bg-active-nav-bg text-active-nav-text border border-line text-[14px] font-bold transition-colors duration-150 hover:opacity-90 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary"
       >
         {initial}
       </button>
@@ -58,25 +58,19 @@ export default function UserMenu({ onAfterLogout }) {
       {open && (
         <div
           role="menu"
-          className="absolute right-0 mt-2 w-64 rounded-[12px] border border-border bg-surface p-2 shadow-lg z-40"
+          className="absolute right-0 mt-2 w-64 rounded-[16px] border border-line bg-card p-2 shadow-lg z-40"
         >
-          <div className="px-3 py-2.5 border-b border-border">
-            <p className="text-[14px] font-semibold text-text-primary truncate">
-              {displayName}
-            </p>
-            {email && (
-              <p className="mt-0.5 text-[12px] text-text-secondary truncate">
-                {email}
-              </p>
-            )}
+          <div className="px-3 py-2.5 border-b border-line">
+            <p className="text-[14px] font-semibold text-ink truncate">{displayName}</p>
+            {email && <p className="mt-0.5 text-[12px] text-muted truncate">{email}</p>}
           </div>
           <button
             type="button"
             role="menuitem"
             onClick={handleLogout}
-            className="mt-1.5 w-full flex items-center gap-2.5 rounded-[8px] px-3 py-2 text-[14px] font-medium text-text-primary hover:bg-hover-background transition-colors duration-150"
+            className="mt-1.5 w-full flex items-center gap-2.5 rounded-[12px] px-3 py-2 text-[14px] font-medium text-ink hover:bg-soft transition-colors duration-150"
           >
-            <LogOut className="h-4 w-4 text-text-secondary" aria-hidden="true" />
+            <LogOut className="h-4 w-4 text-muted" aria-hidden="true" />
             Log out
           </button>
         </div>

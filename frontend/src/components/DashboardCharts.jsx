@@ -16,26 +16,25 @@ import { formatReceiptDate, getFieldInfo } from '../utils/formatters';
 export default function DashboardCharts({ stats, receipts = [] }) {
   const { isDark } = useTheme();
 
-  // Verification status colors stay independent of brand theme (#16A34A, #D97706, #DC2626)
+  // Status colors stay independent of brand gradient (#2E9E5B, #E0A100, #D64545)
   const riskData = [
     {
       name: 'Low risk',
       count: Number(stats?.low_risk ?? 0),
-      color: '#16A34A',
+      color: '#2E9E5B',
     },
     {
       name: 'Needs review',
       count: Number(stats?.needs_review ?? 0),
-      color: '#D97706',
+      color: '#E0A100',
     },
     {
       name: 'High risk',
       count: Number(stats?.high_risk ?? 0),
-      color: '#DC2626',
+      color: '#D64545',
     },
   ];
 
-  // Group real receipts by date for the timeline chart
   const dateCountsMap = new Map();
   receipts.forEach((item) => {
     const rawDate = item.date ?? getFieldInfo(item.receipt?.date).value;
@@ -51,14 +50,14 @@ export default function DashboardCharts({ stats, receipts = [] }) {
       count,
     }));
 
-  const axisColor = isDark ? '#CBD5E1' : '#475569';
-  const gridColor = isDark ? '#2B374B' : '#E7E2D8';
-  const brandLineColor = isDark ? '#D6B36A' : '#17233B';
+  const axisColor = isDark ? '#B4ADC4' : '#5B5668';
+  const gridColor = isDark ? '#231D36' : '#ECE6DE';
+  const brandLineColor = isDark ? '#7C4DEB' : '#6D33D6';
   const tooltipStyle = {
-    backgroundColor: isDark ? '#162238' : '#FFFFFF',
-    borderColor: isDark ? '#2B374B' : '#E7E2D8',
-    borderRadius: '8px',
-    color: isDark ? '#F8FAFC' : '#0F172A',
+    backgroundColor: isDark ? '#1E1930' : '#FFFFFF',
+    borderColor: isDark ? '#2E2744' : '#E6E0EC',
+    borderRadius: '12px',
+    color: isDark ? '#F4F1FA' : '#16131F',
     fontSize: '13px',
   };
 
@@ -66,18 +65,15 @@ export default function DashboardCharts({ stats, receipts = [] }) {
     <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
       {/* Risk distribution chart */}
       <section className="rs-card p-6 sm:p-7" aria-labelledby="risk-chart-heading">
-        <h2
-          id="risk-chart-heading"
-          className="text-[16px] font-bold text-text-primary"
-        >
+        <h2 id="risk-chart-heading" className="text-[16px] font-bold text-ink">
           Receipts by risk level
         </h2>
-        <p className="mt-1 text-[13px] text-text-secondary">
+        <p className="mt-1 text-[13px] text-muted">
           Low risk: {riskData[0].count}, Needs review: {riskData[1].count}, High risk:{' '}
           {riskData[2].count}
         </p>
 
-        <div className="mt-4 h-[230px] w-full" aria-hidden="true">
+        <div className="mt-4 h-[220px] w-full" aria-hidden="true">
           <ResponsiveContainer width="100%" height="100%">
             <BarChart data={riskData} margin={{ top: 8, right: 12, left: -18, bottom: 0 }}>
               <CartesianGrid strokeDasharray="3 3" stroke={gridColor} vertical={false} />
@@ -95,9 +91,9 @@ export default function DashboardCharts({ stats, receipts = [] }) {
               />
               <Tooltip
                 contentStyle={tooltipStyle}
-                cursor={{ fill: isDark ? '#1D2A40' : '#F3F0E9', opacity: 0.6 }}
+                cursor={{ fill: isDark ? '#2A2340' : '#EFE9F3', opacity: 0.6 }}
               />
-              <Bar dataKey="count" name="Receipts" radius={[6, 6, 0, 0]} maxBarSize={56}>
+              <Bar dataKey="count" name="Receipts" radius={[8, 8, 0, 0]} maxBarSize={52}>
                 {riskData.map((entry) => (
                   <Cell key={entry.name} fill={entry.color} />
                 ))}
@@ -109,24 +105,21 @@ export default function DashboardCharts({ stats, receipts = [] }) {
 
       {/* Checked over time chart */}
       <section className="rs-card p-6 sm:p-7" aria-labelledby="timeline-chart-heading">
-        <h2
-          id="timeline-chart-heading"
-          className="text-[16px] font-bold text-text-primary"
-        >
+        <h2 id="timeline-chart-heading" className="text-[16px] font-bold text-ink">
           Receipts over time
         </h2>
-        <p className="mt-1 text-[13px] text-text-secondary">
+        <p className="mt-1 text-[13px] text-muted">
           {timelineData.length > 0
             ? `Showing ${receipts.length} receipt${receipts.length === 1 ? '' : 's'} across ${timelineData.length} date${timelineData.length === 1 ? '' : 's'}`
             : 'No dated receipts available yet'}
         </p>
 
         {timelineData.length === 0 ? (
-          <div className="mt-4 h-[230px] flex items-center justify-center rounded-[10px] border border-dashed border-input-border text-[14px] text-text-secondary">
+          <div className="mt-4 h-[220px] flex items-center justify-center rounded-[14px] border border-dashed border-line text-[14px] text-muted">
             No date timeline available yet.
           </div>
         ) : (
-          <div className="mt-4 h-[230px] w-full" aria-hidden="true">
+          <div className="mt-4 h-[220px] w-full" aria-hidden="true">
             <ResponsiveContainer width="100%" height="100%">
               <AreaChart data={timelineData} margin={{ top: 8, right: 12, left: -18, bottom: 0 }}>
                 <defs>
