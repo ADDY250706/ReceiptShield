@@ -418,7 +418,7 @@ export default function DashboardPage({ view = 'receipts' }) {
                               </Link>
                             </td>
                             <td className="px-5 sm:px-6 py-4 text-ink font-medium whitespace-nowrap">
-                              {formatCurrency(row.total) || 'Not found'}
+                              {formatCurrency(row.total, row.currency) || 'Not found'}
                             </td>
                             <td className="px-5 sm:px-6 py-4 text-muted whitespace-nowrap">
                               {formatReceiptDate(row.date) || 'Not found'}

@@ -20,14 +20,40 @@ export function getFieldInfo(field, fallbackMissing = false) {
   };
 }
 
-export function formatCurrency(value) {
+export function formatCurrency(value, currency = 'INR') {
   if (value === null || value === undefined || Number.isNaN(Number(value))) {
     return null;
   }
-  return `₹${Number(value).toLocaleString('en-IN', {
-    minimumFractionDigits: 2,
-    maximumFractionDigits: 2,
-  })}`;
+
+  const currencyMap = {
+    '$': 'USD',
+    'US$': 'USD',
+    'USD': 'USD',
+    '₹': 'INR',
+    'INR': 'INR',
+    '€': 'EUR',
+    'EUR': 'EUR',
+    '£': 'GBP',
+    'GBP': 'GBP',
+  };
+
+  const code = currencyMap[String(currency).trim().toUpperCase()]
+    || currencyMap[String(currency).trim()]
+    || String(currency).trim().toUpperCase();
+
+  try {
+    return new Intl.NumberFormat(
+      code === 'INR' ? 'en-IN' : 'en-US',
+      {
+        style: 'currency',
+        currency: code,
+        minimumFractionDigits: 2,
+        maximumFractionDigits: 2,
+      }
+    ).format(Number(value));
+  } catch {
+    return Number(value).toFixed(2);
+  }
 }
 
 export function formatReceiptDate(dateStr) {

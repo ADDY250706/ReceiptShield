@@ -18,6 +18,7 @@ def normalize_ai_result(raw: dict[str, Any]) -> dict[str, Any]:
         "tax": raw.get("tax"),
         "additional_charges": raw.get("additional_charges"),
         "total": raw.get("total"),
+        "currency": raw.get("currency"),
         "payment_method": raw.get("payment_method"),
         "items": [
             {

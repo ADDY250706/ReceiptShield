@@ -142,6 +142,7 @@ def list_receipts(user_id: str):
             "receipt_id": record["receipt_id"],
             "merchant": record["merchant"],
             "invoice_number": record["receipt_number"],
+            "currency": (result.get("receipt") or {}).get("currency"),
             "date": record["receipt_date"],
             "total": record["total"],
             "status": record["status"],
