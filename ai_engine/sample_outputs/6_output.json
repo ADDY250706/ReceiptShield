@@ -2,9 +2,9 @@
   "merchant": "Deccan Spice",
   "receipt_number": "80110",
   "date": "2019-07-26",
-  "time": "10:56:49",
+  "time": "22:56:49",
   "subtotal": 35.95,
-  "discount": -8.99,
+  "discount": 8.99,
   "tax_rate": null,
   "tax": 2.98,
   "additional_charges": 8.09,
@@ -43,21 +43,18 @@
     },
     {
       "description": "Online Offer",
-      "quantity": 1.0,
-      "unit_price": -8.99,
+      "quantity": null,
+      "unit_price": null,
       "total_price": -8.99
     }
   ],
   "confidence": {
-    "merchant": 0.99,
-    "receipt_number": 0.99,
-    "date": 0.99,
-    "time": 0.99,
-    "subtotal": 0.99,
-    "discount": 0.99,
-    "tax": 0.99,
-    "additional_charges": 0.99,
-    "total": 0.99
+    "merchant": 1.0,
+    "receipt_number": 1.0,
+    "date": 1.0,
+    "subtotal": 1.0,
+    "tax": 1.0,
+    "total": 1.0
   },
   "uncertain_fields": [],
   "parser_metadata": {
@@ -68,91 +65,87 @@
   },
   "tampering_analysis": {
     "status": "REVIEW_RECOMMENDED",
-    "indicator_level": "MODERATE_CONFIDENCE_INDICATOR",
-    "composite_anomaly_score": 0.06,
+    "indicator_level": "MODERATE_VISUAL_ANOMALY",
+    "composite_anomaly_score": 0.34,
     "indicators": {
       "ela_compression": {
         "score": 0.0,
-        "explanation": "JPEG compression error levels appear uniform across the receipt."
+        "explanation": "No strong localized JPEG recompression outlier was detected."
       },
       "noise_consistency": {
-        "score": 0.14,
-        "explanation": "Detected 17 region(s) where local surface grain or edge sharpness differs significantly from surrounding receipt paper."
+        "score": 0.86,
+        "explanation": "Found 4 unusually smooth background candidate region(s) after masking likely printed text and strong edges."
       },
       "copy_move": {
         "score": 0.0,
-        "explanation": "No duplicated or cloned visual patches detected across separated areas."
+        "explanation": "No sufficiently supported geometrically consistent copy-move match cluster was detected."
       }
     },
     "suspicious_regions": [
       {
-        "indicator": "UNIFORM_SMOOTH_PATCH",
+        "indicator": "UNUSUALLY_SMOOTH_BACKGROUND",
         "bbox": [
-          434,
-          83,
-          62,
-          83
-        ],
-        "severity": 0.29,
-        "explanation": "Region lacks natural paper/camera grain compared to surrounding receipt; possible digital whiteout or solid-color overlay."
-      },
-      {
-        "indicator": "UNIFORM_SMOOTH_PATCH",
-        "bbox": [
-          496,
-          332,
-          62,
-          83
-        ],
-        "severity": 0.29,
-        "explanation": "Region lacks natural paper/camera grain compared to surrounding receipt; possible digital whiteout or solid-color overlay."
-      },
-      {
-        "indicator": "UNIFORM_SMOOTH_PATCH",
-        "bbox": [
-          434,
-          913,
-          62,
-          87
-        ],
-        "severity": 0.29,
-        "explanation": "Region lacks natural paper/camera grain compared to surrounding receipt; possible digital whiteout or solid-color overlay."
-      },
-      {
-        "indicator": "UNIFORM_SMOOTH_PATCH",
-        "bbox": [
-          496,
-          913,
-          62,
-          87
-        ],
-        "severity": 0.29,
-        "explanation": "Region lacks natural paper/camera grain compared to surrounding receipt; possible digital whiteout or solid-color overlay."
-      },
-      {
-        "indicator": "UNIFORM_SMOOTH_PATCH",
-        "bbox": [
-          124,
+          375,
           0,
-          62,
-          83
+          469,
+          125
         ],
-        "severity": 0.28,
-        "explanation": "Region lacks natural paper/camera grain compared to surrounding receipt; possible digital whiteout or solid-color overlay."
+        "bbox_format": "xyxy",
+        "severity": 1.0,
+        "explanation": "Background texture in this candidate region is smoother than other sampled background areas. Blank paper, lighting, scanning or image processing can produce the same pattern."
       },
       {
-        "indicator": "UNIFORM_SMOOTH_PATCH",
+        "indicator": "UNUSUALLY_SMOOTH_BACKGROUND",
         "bbox": [
-          496,
-          83,
-          62,
-          83
+          469,
+          0,
+          562,
+          125
         ],
-        "severity": 0.28,
-        "explanation": "Region lacks natural paper/camera grain compared to surrounding receipt; possible digital whiteout or solid-color overlay."
+        "bbox_format": "xyxy",
+        "severity": 1.0,
+        "explanation": "Background texture in this candidate region is smoother than other sampled background areas. Blank paper, lighting, scanning or image processing can produce the same pattern."
+      },
+      {
+        "indicator": "UNUSUALLY_SMOOTH_BACKGROUND",
+        "bbox": [
+          375,
+          125,
+          469,
+          250
+        ],
+        "bbox_format": "xyxy",
+        "severity": 1.0,
+        "explanation": "Background texture in this candidate region is smoother than other sampled background areas. Blank paper, lighting, scanning or image processing can produce the same pattern."
+      },
+      {
+        "indicator": "UNUSUALLY_SMOOTH_BACKGROUND",
+        "bbox": [
+          281,
+          250,
+          375,
+          375
+        ],
+        "bbox_format": "xyxy",
+        "severity": 1.0,
+        "explanation": "Background texture in this candidate region is smoother than other sampled background areas. Blank paper, lighting, scanning or image processing can produce the same pattern."
       }
     ],
-    "warnings": [],
-    "disclaimer": "Experimental visual forensic indicators only; composite score is not a probability of fraud. Combine with independent backend financial verification."
+    "warnings": [
+      "Highlighted areas are candidate visual irregularities, not confirmed edits. Printed text, blank paper, scanning and compression can cause false positives.",
+      "No reliable copy-move match cluster was established; this does not rule out image manipulation."
+    ],
+    "image_dimensions": {
+      "width": 750,
+      "height": 1000
+    },
+    "bbox_format": "xyxy",
+    "disclaimer": "Experimental visual forensic indicators only. Scores are heuristic and are not a probability of fraud; highlighted regions are candidates for human review. Combine with independent backend financial verification."
+  },
+  "source_metadata": {
+    "filename": "6.jpg",
+    "is_pdf": false,
+    "image_width": 750,
+    "image_height": 1000
   }
 }

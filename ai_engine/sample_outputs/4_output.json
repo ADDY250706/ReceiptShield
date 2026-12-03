@@ -3,9 +3,9 @@
   "receipt_number": "2-29506-838",
   "date": "2019-08-22",
   "time": "08:37",
-  "subtotal": 77.25,
+  "subtotal": null,
   "discount": null,
-  "tax_rate": "19%",
+  "tax_rate": "19.0%",
   "tax": 12.33,
   "additional_charges": null,
   "total": 77.25,
@@ -37,16 +37,16 @@
     }
   ],
   "confidence": {
-    "merchant": 0.99,
-    "receipt_number": 0.99,
-    "date": 0.99,
-    "time": 0.99,
-    "subtotal": 0.99,
-    "tax": 0.99,
-    "total": 0.99,
-    "payment_method": 0.99
+    "merchant": 1.0,
+    "receipt_number": 1.0,
+    "date": 1.0,
+    "subtotal": 0.0,
+    "tax": 1.0,
+    "total": 1.0
   },
-  "uncertain_fields": [],
+  "uncertain_fields": [
+    "subtotal"
+  ],
   "parser_metadata": {
     "status": "STRUCTURALLY_VALID",
     "validation_scope": "structural_only",
@@ -56,26 +56,37 @@
   "tampering_analysis": {
     "status": "INCONCLUSIVE",
     "indicator_level": "LOW_CONFIDENCE",
-    "composite_anomaly_score": 0.28,
+    "composite_anomaly_score": 0.34,
     "indicators": {
       "ela_compression": {
-        "score": 0.64,
-        "explanation": "Elevated global JPEG compression differences detected, likely caused by prior resaving or resizing rather than a localized edit."
+        "score": 0.0,
+        "explanation": "No strong localized JPEG recompression outlier was detected."
       },
       "noise_consistency": {
-        "score": 0.26,
-        "explanation": "Surface grain and edge noise remain consistent across receipt regions."
+        "score": 0.86,
+        "explanation": "No strong unusually-smooth background patch was detected after masking likely printed text and strong edges."
       },
       "copy_move": {
         "score": 0.0,
-        "explanation": "No duplicated or cloned visual patches detected across separated areas."
+        "explanation": "ORB matches did not form a consistent spatial-displacement cluster."
       }
     },
     "suspicious_regions": [],
     "warnings": [
-      "Elevated global JPEG compression differences detected.",
-      "No localized alteration region could be identified."
+      "Elevated heuristic scores were not supported by a localized candidate region; result is inconclusive.",
+      "No reliable copy-move match cluster was established; this does not rule out image manipulation."
     ],
-    "disclaimer": "Experimental visual forensic indicators only; composite score is not a probability of fraud. Combine with independent backend financial verification."
+    "image_dimensions": {
+      "width": 964,
+      "height": 863
+    },
+    "bbox_format": "xyxy",
+    "disclaimer": "Experimental visual forensic indicators only. Scores are heuristic and are not a probability of fraud; highlighted regions are candidates for human review. Combine with independent backend financial verification."
+  },
+  "source_metadata": {
+    "filename": "4.jpg",
+    "is_pdf": false,
+    "image_width": 964,
+    "image_height": 863
   }
 }

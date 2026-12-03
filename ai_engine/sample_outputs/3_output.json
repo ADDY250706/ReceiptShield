@@ -5,7 +5,7 @@
   "time": "14:31",
   "subtotal": 53.46,
   "discount": null,
-  "tax_rate": "4%",
+  "tax_rate": "4.0%",
   "tax": 2.14,
   "additional_charges": null,
   "total": 55.6,
@@ -31,14 +31,12 @@
     }
   ],
   "confidence": {
-    "merchant": 0.99,
-    "receipt_number": 0.99,
-    "date": 0.99,
-    "time": 0.99,
-    "subtotal": 0.99,
-    "tax": 0.99,
-    "total": 0.99,
-    "payment_method": 0.99
+    "merchant": 1.0,
+    "receipt_number": 1.0,
+    "date": 1.0,
+    "subtotal": 1.0,
+    "tax": 1.0,
+    "total": 1.0
   },
   "uncertain_fields": [],
   "parser_metadata": {
@@ -48,94 +46,38 @@
     "warnings": []
   },
   "tampering_analysis": {
-    "status": "REVIEW_RECOMMENDED",
-    "indicator_level": "HIGH_CONFIDENCE_INDICATOR",
-    "composite_anomaly_score": 0.7,
+    "status": "NO_VISUAL_ANOMALY_DETECTED",
+    "indicator_level": "LOW_CONFIDENCE",
+    "composite_anomaly_score": 0.0,
     "indicators": {
       "ela_compression": {
-        "score": 1.0,
-        "explanation": "Elevated global JPEG compression differences detected, likely caused by prior resaving or resizing rather than a localized edit."
+        "score": 0.0,
+        "explanation": "No strong localized JPEG recompression outlier was detected."
       },
       "noise_consistency": {
-        "score": 1.0,
-        "explanation": "Detected 46 region(s) where local surface grain or edge sharpness differs significantly from surrounding receipt paper."
+        "score": 0.0,
+        "explanation": "No strong unusually-smooth background patch was detected after masking likely printed text and strong edges."
       },
       "copy_move": {
         "score": 0.0,
-        "explanation": "No duplicated or cloned visual patches detected across separated areas."
+        "explanation": "ORB matches did not form a consistent spatial-displacement cluster."
       }
     },
-    "suspicious_regions": [
-      {
-        "indicator": "LOCAL_NOISE_SPIKE",
-        "bbox": [
-          176,
-          49,
-          44,
-          49
-        ],
-        "severity": 1.0,
-        "explanation": "Sharp local edge/noise spike relative to neighboring receipt regions; possible pasted text or sharp font splice."
-      },
-      {
-        "indicator": "LOCAL_NOISE_SPIKE",
-        "bbox": [
-          220,
-          49,
-          44,
-          49
-        ],
-        "severity": 1.0,
-        "explanation": "Sharp local edge/noise spike relative to neighboring receipt regions; possible pasted text or sharp font splice."
-      },
-      {
-        "indicator": "LOCAL_NOISE_SPIKE",
-        "bbox": [
-          264,
-          49,
-          44,
-          49
-        ],
-        "severity": 1.0,
-        "explanation": "Sharp local edge/noise spike relative to neighboring receipt regions; possible pasted text or sharp font splice."
-      },
-      {
-        "indicator": "LOCAL_NOISE_SPIKE",
-        "bbox": [
-          308,
-          49,
-          44,
-          49
-        ],
-        "severity": 1.0,
-        "explanation": "Sharp local edge/noise spike relative to neighboring receipt regions; possible pasted text or sharp font splice."
-      },
-      {
-        "indicator": "LOCAL_NOISE_SPIKE",
-        "bbox": [
-          132,
-          98,
-          44,
-          49
-        ],
-        "severity": 1.0,
-        "explanation": "Sharp local edge/noise spike relative to neighboring receipt regions; possible pasted text or sharp font splice."
-      },
-      {
-        "indicator": "LOCAL_NOISE_SPIKE",
-        "bbox": [
-          220,
-          98,
-          44,
-          49
-        ],
-        "severity": 1.0,
-        "explanation": "Sharp local edge/noise spike relative to neighboring receipt regions; possible pasted text or sharp font splice."
-      }
-    ],
+    "suspicious_regions": [],
     "warnings": [
-      "Elevated global JPEG compression differences detected."
+      "No reliable copy-move match cluster was established; this does not rule out image manipulation."
     ],
-    "disclaimer": "Experimental visual forensic indicators only; composite score is not a probability of fraud. Combine with independent backend financial verification."
+    "image_dimensions": {
+      "width": 534,
+      "height": 597
+    },
+    "bbox_format": "xyxy",
+    "disclaimer": "Experimental visual forensic indicators only. Scores are heuristic and are not a probability of fraud; highlighted regions are candidates for human review. Combine with independent backend financial verification."
+  },
+  "source_metadata": {
+    "filename": "3.jpg",
+    "is_pdf": false,
+    "image_width": 534,
+    "image_height": 597
   }
 }

@@ -5,10 +5,10 @@
   "time": "14:31",
   "subtotal": 53.46,
   "discount": null,
-  "tax_rate": "4%",
+  "tax_rate": "4.0%",
   "tax": 2.14,
   "additional_charges": null,
-  "total": 55.6,
+  "total": 95.6,
   "payment_method": "AMEX",
   "items": [
     {
@@ -31,18 +31,14 @@
     }
   ],
   "confidence": {
-    "merchant": 0.98,
-    "receipt_number": 0.95,
-    "date": 0.98,
-    "time": 0.98,
-    "subtotal": 0.98,
-    "tax": 0.98,
-    "total": 0.75,
-    "payment_method": 0.95
+    "merchant": 1.0,
+    "receipt_number": 1.0,
+    "date": 1.0,
+    "subtotal": 1.0,
+    "tax": 1.0,
+    "total": 0.9
   },
-  "uncertain_fields": [
-    "total"
-  ],
+  "uncertain_fields": [],
   "parser_metadata": {
     "status": "STRUCTURALLY_VALID",
     "validation_scope": "structural_only",
@@ -51,93 +47,75 @@
   },
   "tampering_analysis": {
     "status": "REVIEW_RECOMMENDED",
-    "indicator_level": "HIGH_CONFIDENCE_INDICATOR",
-    "composite_anomaly_score": 0.7,
+    "indicator_level": "MODERATE_VISUAL_ANOMALY",
+    "composite_anomaly_score": 0.48,
     "indicators": {
       "ela_compression": {
-        "score": 1.0,
-        "explanation": "Elevated global JPEG compression differences detected, likely caused by prior resaving or resizing rather than a localized edit."
+        "score": 0.33,
+        "explanation": "No strong localized JPEG recompression outlier was detected."
       },
       "noise_consistency": {
         "score": 1.0,
-        "explanation": "Detected 33 region(s) where local surface grain or edge sharpness differs significantly from surrounding receipt paper."
+        "explanation": "Found 3 unusually smooth background candidate region(s) after masking likely printed text and strong edges."
       },
       "copy_move": {
         "score": 0.0,
-        "explanation": "No duplicated or cloned visual patches detected across separated areas."
+        "explanation": "ORB matches did not form a consistent spatial-displacement cluster."
       }
     },
     "suspicious_regions": [
       {
-        "indicator": "LOCAL_NOISE_SPIKE",
+        "indicator": "UNUSUALLY_SMOOTH_BACKGROUND",
         "bbox": [
-          176,
-          49,
-          44,
-          49
+          267,
+          373,
+          334,
+          448
         ],
+        "bbox_format": "xyxy",
         "severity": 1.0,
-        "explanation": "Sharp local edge/noise spike relative to neighboring receipt regions; possible pasted text or sharp font splice."
+        "explanation": "Background texture in this candidate region is smoother than other sampled background areas. Blank paper, lighting, scanning or image processing can produce the same pattern."
       },
       {
-        "indicator": "LOCAL_NOISE_SPIKE",
+        "indicator": "UNUSUALLY_SMOOTH_BACKGROUND",
         "bbox": [
-          220,
-          49,
-          44,
-          49
+          334,
+          373,
+          400,
+          448
         ],
+        "bbox_format": "xyxy",
         "severity": 1.0,
-        "explanation": "Sharp local edge/noise spike relative to neighboring receipt regions; possible pasted text or sharp font splice."
+        "explanation": "Background texture in this candidate region is smoother than other sampled background areas. Blank paper, lighting, scanning or image processing can produce the same pattern."
       },
       {
-        "indicator": "LOCAL_NOISE_SPIKE",
+        "indicator": "UNUSUALLY_SMOOTH_BACKGROUND",
         "bbox": [
-          264,
-          49,
-          44,
-          49
+          400,
+          373,
+          467,
+          448
         ],
+        "bbox_format": "xyxy",
         "severity": 1.0,
-        "explanation": "Sharp local edge/noise spike relative to neighboring receipt regions; possible pasted text or sharp font splice."
-      },
-      {
-        "indicator": "LOCAL_NOISE_SPIKE",
-        "bbox": [
-          220,
-          98,
-          44,
-          49
-        ],
-        "severity": 1.0,
-        "explanation": "Sharp local edge/noise spike relative to neighboring receipt regions; possible pasted text or sharp font splice."
-      },
-      {
-        "indicator": "LOCAL_NOISE_SPIKE",
-        "bbox": [
-          132,
-          196,
-          44,
-          49
-        ],
-        "severity": 1.0,
-        "explanation": "Sharp local edge/noise spike relative to neighboring receipt regions; possible pasted text or sharp font splice."
-      },
-      {
-        "indicator": "LOCAL_NOISE_SPIKE",
-        "bbox": [
-          176,
-          196,
-          44,
-          49
-        ],
-        "severity": 1.0,
-        "explanation": "Sharp local edge/noise spike relative to neighboring receipt regions; possible pasted text or sharp font splice."
+        "explanation": "Background texture in this candidate region is smoother than other sampled background areas. Blank paper, lighting, scanning or image processing can produce the same pattern."
       }
     ],
     "warnings": [
-      "Elevated global JPEG compression differences detected."
+      "Highlighted areas are candidate visual irregularities, not confirmed edits. Printed text, blank paper, scanning and compression can cause false positives.",
+      "No reliable copy-move match cluster was established; this does not rule out image manipulation."
     ],
-    "disclaimer": "Experimental visual forensic indicators only; composite score is not a probability of fraud. Combine with independent backend financial verification."
+    "image_dimensions": {
+      "width": 534,
+      "height": 597
+    },
+    "bbox_format": "xyxy",
+    "disclaimer": "Experimental visual forensic indicators only. Scores are heuristic and are not a probability of fraud; highlighted regions are candidates for human review. Combine with independent backend financial verification."
+  },
+  "source_metadata": {
+    "filename": "case3_tampered_amount.jpg",
+    "is_pdf": false,
+    "image_width": 534,
+    "image_height": 597
   }
 }
