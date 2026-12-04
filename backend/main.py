@@ -122,12 +122,27 @@ async def analyze_uploaded_receipt(
             receipt,
         )
 
+        source_metadata = normalized["source_metadata"]
+
+        image_width = source_metadata.get("image_width")
+        image_height = source_metadata.get("image_height")
+
+        ocr_pages = []
+
+        if image_width and image_height:
+            ocr_pages.append({
+                "page": 1,
+                "width": int(image_width),
+                "height": int(image_height),
+            })
+
         result = {
             "receipt_id": upload_data["receipt_id"],
             "status": "COMPLETED",
             "receipt": receipt,
             # The current AI output doesn't provide raw OCR text or page data.
-            "ocr": {"pages": []},
+            # Raw OCR text is unavailable, but original image dimensions are preserved.
+            "ocr": {"pages": ocr_pages},
             "verification": verification,
             "tampering_analysis": normalized["tampering_analysis"],
             "risk": risk,

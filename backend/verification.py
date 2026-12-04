@@ -1,9 +1,10 @@
-
 from datetime import date
 from decimal import Decimal, InvalidOperation
 
 
-TOLERANCE = Decimal("0.02")
+DEFAULT_TOLERANCE = Decimal("0.02")
+ZERO_DECIMAL_CURRENCIES = {"JPY", "KRW", "VND", "IDR"}
+CASH_ROUNDING_CURRENCIES = {"INR", "CAD", "AUD", "NZD", "CHF", "SEK", "NOK", "DKK"}
 
 
 def to_decimal(value):
@@ -17,6 +18,23 @@ def to_decimal(value):
         return None
 
 
+def get_currency_tolerance(currency: str | None, expected: Decimal, actual: Decimal) -> tuple[Decimal, bool]:
+    """
+    Return (tolerance, cash_rounding_applied) based on currency rules.
+    Standard tolerance is 0.02; cash-rounded currencies allow up to 0.50
+    only when the printed total is a whole integer (e.g., 562.87 -> 563.00).
+    """
+    code = (currency or "").strip().upper()
+    if code in ZERO_DECIMAL_CURRENCIES:
+        return Decimal("1"), False
+
+    diff = abs(expected - actual)
+    if code in CASH_ROUNDING_CURRENCIES and actual == actual.to_integral_value() and diff <= Decimal("0.50"):
+        return Decimal("0.50"), True
+
+    return DEFAULT_TOLERANCE, False
+
+
 def check_arithmetic(receipt: dict) -> dict:
     """
     Check:
@@ -26,29 +44,49 @@ def check_arithmetic(receipt: dict) -> dict:
     subtotal = to_decimal(receipt.get("subtotal"))
     tax = to_decimal(receipt.get("tax"))
     total = to_decimal(receipt.get("total"))
+    currency = receipt.get("currency")
 
-    discount = to_decimal(receipt.get("discount"))
-    additional = to_decimal(receipt.get("additional_charges"))
+    raw_discount = to_decimal(receipt.get("discount"))
+    raw_additional = to_decimal(receipt.get("additional_charges"))
 
     if subtotal is None or tax is None or total is None:
+        missing = [
+            name for name, val in [("subtotal", subtotal), ("tax", tax), ("total", total)]
+            if val is None
+        ]
         return {
             "status": "INCOMPLETE",
             "message": "Insufficient monetary data to verify the receipt total.",
             "expected_total": None,
             "actual_total": float(total) if total is not None else None,
-            "difference": None
+            "difference": None,
+            "missing_components": missing,
         }
 
-    # A missing discount or additional charge is treated as zero.
-    discount = discount if discount is not None else Decimal("0")
-    additional = additional if additional is not None else Decimal("0")
+    # Guard: do not silently treat missing discount as 0 when total is well below subtotal.
+    if raw_discount is None and (subtotal - total) > Decimal("1.00"):
+        return {
+            "status": "INCOMPLETE",
+            "message": "Printed total is lower than subtotal, but no discount was extracted.",
+            "expected_total": None,
+            "actual_total": float(total),
+            "difference": None,
+            "missing_components": ["discount"],
+        }
+
+    discount = abs(raw_discount) if raw_discount is not None else Decimal("0")
+    additional = raw_additional if raw_additional is not None else Decimal("0")
 
     expected = subtotal + tax + additional - discount
     difference = abs(expected - total)
+    tolerance, cash_rounded = get_currency_tolerance(currency, expected, total)
 
-    if difference <= TOLERANCE:
+    if difference <= tolerance:
         status = "PASS"
-        message = "Receipt total matches the calculated amount."
+        if cash_rounded and difference > DEFAULT_TOLERANCE:
+            message = f"Receipt total matches calculated amount after {currency} cash rounding ({difference})."
+        else:
+            message = "Receipt total matches the calculated amount."
     else:
         status = "MISMATCH"
         message = "Receipt total does not match the calculated amount."
@@ -58,7 +96,13 @@ def check_arithmetic(receipt: dict) -> dict:
         "message": message,
         "expected_total": float(expected),
         "actual_total": float(total),
-        "difference": float(difference)
+        "difference": float(difference),
+        "components_used": {
+            "subtotal": float(subtotal),
+            "discount": float(discount),
+            "tax": float(tax),
+            "additional_charges": float(additional),
+        },
     }
 
 
@@ -89,6 +133,13 @@ def check_line_items(receipt: dict) -> dict:
 
         value = to_decimal(item.get("total_price", item.get("line_total")))
 
+        # Fallback: compute quantity * unit_price when line_total is missing
+        if value is None:
+            qty = to_decimal(item.get("quantity"))
+            unit_price = to_decimal(item.get("unit_price"))
+            if qty is not None and unit_price is not None:
+                value = qty * unit_price
+
         if value is None:
             return {
                 "status": "NOT_ENOUGH_DATA",
@@ -102,7 +153,7 @@ def check_line_items(receipt: dict) -> dict:
     calculated = sum(item_totals, Decimal("0"))
     difference = abs(calculated - subtotal)
 
-    if difference <= TOLERANCE:
+    if difference <= DEFAULT_TOLERANCE:
         status = "PASS"
         message = "Item totals match the receipt subtotal."
     else:
@@ -116,6 +167,7 @@ def check_line_items(receipt: dict) -> dict:
         "receipt_subtotal": float(subtotal),
         "difference": float(difference)
     }
+
 
 
 def check_required_fields(receipt: dict) -> dict:

@@ -54,6 +54,7 @@ Return ONLY a valid JSON object matching this exact schema:
   "discount": number | null,
   "tax_rate": string | null,
   "tax": number | null,
+  "additional_charges": number | null,
   "tip": number | null,
   "total": number | null,
   "payment_method": string | null,
@@ -80,8 +81,16 @@ Return ONLY a valid JSON object matching this exact schema:
 Rules:
 - Read carefully from the receipt image.
 - Use null if a field is genuinely missing or unreadable.
+- Financial field separation (IMPORTANT):
+  * "subtotal": The sum of line items BEFORE discounts, taxes, and extra fees.
+  * "discount": Total monetary discount subtracted from the subtotal (always as a positive number, e.g., if receipt says "Discount 50%: -475.00", return 475.0). Do NOT include discounts inside subtotal or tax.
+  * "tax": Total government taxes ONLY (e.g., GST, CGST + SGST, IGST, Service Tax, VAT, Sales Tax). Do NOT merge service charges, delivery fees, or packaging charges into "tax".
+  * "additional_charges": Sum of non-tax surcharges such as Service Charge, Delivery Fee, Packaging Charge, Platform Fee, or Convenience Fee. If none exist, return null.
+  * "tip": Voluntary gratuity/tip if listed separately.
+  * "total": The final payable amount at the bottom, regardless of label (e.g., "Total", "Grand Total", "Gross Amount", "Net Amount", "Amount Due", "Balance Due", "Total Paid"). Never leave "total" null if a final amount is printed on the receipt.
+
 - Currency inference (return ISO 4217 3-letter code like "USD", "INR", "GBP", "EUR", "CAD", "AUD"):
-  * Use currency symbols AND contextual cues together: phone country codes (e.g., +1 -> USD/CAD, +91 -> INR, +44 -> GBP), merchant address/city/state/postal code (e.g., US state/ZIP -> USD, Indian city/PIN/GSTIN -> INR), and tax labels (e.g., "Sales Tax" or "TAX 4%" with $ / +1 -> USD; "GST", "CGST", "SGST", "IGST" -> INR; "VAT" -> GBP/EUR).
+  * Use currency symbols AND contextual cues together: phone country codes (e.g., +1 -> USD/CAD, +91 -> INR, +44 -> GBP), merchant address/city/state/postal code (e.g., US state/ZIP -> USD, Indian city/PIN/GSTIN -> INR), and tax labels (e.g., "Sales Tax" or "TAX 4%" with $ / +1 -> USD; "GST", "CGST", "SGST", "IGST", "Service Tax" -> INR; "VAT" -> GBP/EUR).
   * When symbol + country/phone/address/tax cues clearly agree (such as "$" with "+1 (609)" or a US address), set "currency" to "USD" with high confidence (>= 0.90).
   * Only lower "currency" confidence (< 0.75) or return null when "$" or amounts appear with NO country, phone, address, or regional tax cues to distinguish USD vs CAD/AUD/SGD.
 - Use numeric values (floats) for amounts, prices, and quantities, NOT strings.
@@ -89,6 +98,7 @@ Rules:
 - Confidence values must be between 0.0 and 1.0.
 - Do NOT wrap the response in markdown fences or add extra commentary.
 """
+
 
 ImageInput = Union[str, Path, bytes, bytearray, np.ndarray]
 

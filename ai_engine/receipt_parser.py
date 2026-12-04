@@ -257,10 +257,21 @@ def parse_receipt(raw_data: Dict[str, Any]) -> Dict[str, Any]:
 
     subtotal = parse_monetary(raw_data.get("subtotal"), "subtotal", warnings)
     discount = parse_monetary(raw_data.get("discount"), "discount", warnings)
+    if discount is not None and discount < 0:
+        discount = abs(discount)
+
     tax_rate = standardize_tax_rate(raw_data.get("tax_rate"))
     tax = parse_monetary(raw_data.get("tax"), "tax", warnings)
-    additional_charges = parse_monetary(raw_data.get("additional_charges"), "additional_charges", warnings)
+
+    raw_additional = parse_monetary(raw_data.get("additional_charges"), "additional_charges", warnings)
+    raw_tip = parse_monetary(raw_data.get("tip"), "tip", warnings)
+    if raw_additional is not None and raw_tip is not None:
+        additional_charges = round(raw_additional + raw_tip, 2)
+    else:
+        additional_charges = raw_additional if raw_additional is not None else raw_tip
+
     total = parse_monetary(raw_data.get("total"), "total", warnings)
+
     payment_method = normalize_null(raw_data.get("payment_method"))
 
     items = parse_items(raw_data.get("items"), warnings)
