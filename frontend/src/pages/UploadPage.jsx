@@ -2,11 +2,13 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import { Camera, FileText, Loader2, Receipt, Trash2, Upload } from 'lucide-react';
 import AppShell from '../components/AppShell';
-import StatusPill from '../components/StatusPill';
+import DecisionStatusBadges from '../components/DecisionStatusBadges';
+import { ReceiptDates, ReviewedByLine } from '../components/ReceiptDates';
 import ErrorBanner from '../components/ErrorBanner';
 import { analyzeReceipt, getReceipts, MAX_FILE_MB, validateReceiptFile } from '../services/api';
-import { getRiskLevelBadge } from '../utils/statusMappings';
-import { formatMoney, formatReceiptDate, getFieldInfo } from '../utils/formatters';
+import { extractReceiptDecision } from '../utils/statusMappings';
+import { formatMoney, getFieldInfo } from '../utils/formatters';
+import { useAuth } from '../context/AuthContext';
 import { useToast } from '../context/ToastContext';
 
 function getFriendlyUploadError(err) {
@@ -38,6 +40,7 @@ function getFriendlyUploadError(err) {
 }
 
 export default function UploadPage() {
+  const { user } = useAuth();
   const navigate = useNavigate();
   const { showToast } = useToast();
   const fileInputRef = useRef(null);
@@ -365,17 +368,9 @@ export default function UploadPage() {
           ) : (
             <ul className="mt-3 divide-y divide-line">
               {recentReceipts.map((item) => {
-                const effectiveLevel =
-                  item.review_status === 'approved'
-                    ? 'LOW_RISK'
-                    : item.review_status === 'rejected'
-                    ? 'HIGH_RISK'
-                    : item.risk?.level;
-                const badge = getRiskLevelBadge(effectiveLevel);
+                const decInfo = extractReceiptDecision(item);
                 const merchantName =
                   item.merchant ?? getFieldInfo(item.receipt?.merchant).value;
-                const rawDate = item.date ?? getFieldInfo(item.receipt?.date).value;
-                const dateLabel = formatReceiptDate(rawDate) || '—';
                 const total = item.total ?? getFieldInfo(item.receipt?.total).value ?? null;
                 const currency = item.currency ?? getFieldInfo(item.receipt?.currency).value ?? null;
                 const printedSymbol = item.currency_symbol ?? item.receipt?.currency_symbol ?? null;
@@ -384,20 +379,25 @@ export default function UploadPage() {
                   <li key={item.receipt_id}>
                     <Link
                       to={`/receipts/${item.receipt_id}`}
-                      className="py-3.5 grid grid-cols-[1fr_auto_auto] sm:grid-cols-4 items-center gap-3 hover:bg-soft -mx-3 px-3 rounded-[12px] transition-colors duration-150"
+                      className="py-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 hover:bg-soft -mx-3 px-3 rounded-[12px] transition-colors duration-150"
                     >
-                      <span className="text-[14px] font-semibold text-ink truncate min-w-0">
-                        {merchantName || 'Not found'}
-                      </span>
-                      <span className="text-[13px] font-medium text-ink hidden sm:inline text-right whitespace-nowrap">
-                        {amountLabel || '—'}
-                      </span>
-                      <span className="text-[13px] text-muted sm:text-center whitespace-nowrap">
-                        {dateLabel}
-                      </span>
-                      <span className="justify-self-end">
-                        <StatusPill label={badge.label} tone={badge.tone} showDot />
-                      </span>
+                      <div className="min-w-0 space-y-1">
+                        <div className="flex items-center gap-2.5 flex-wrap">
+                          <span className="text-[14px] font-semibold text-ink truncate">
+                            {merchantName || 'Not found'}
+                          </span>
+                          {amountLabel && (
+                            <span className="text-[13px] font-medium text-ink">
+                              {amountLabel}
+                            </span>
+                          )}
+                        </div>
+                        <ReceiptDates item={item} variant="inline" className="text-[12px]" />
+                      </div>
+                      <div className="flex flex-col sm:items-end gap-1 shrink-0">
+                        <DecisionStatusBadges decisionInfo={decInfo} currentUser={user} compact />
+                        <ReviewedByLine item={item} currentUser={user} className="sm:text-right" />
+                      </div>
                     </Link>
                   </li>
                 );

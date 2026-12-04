@@ -240,3 +240,99 @@ export function getFlagReasonDisplay(reasonText, { tamperingStatus, breakdown } 
 
   return { text: displayText, tooltip, points };
 }
+
+export function getDecisionBadge(finalDecision) {
+  const norm = String(finalDecision || '').trim().toLowerCase();
+  if (norm === 'passed' || norm === 'approved') {
+    return { label: 'Passed', tone: 'green', key: 'passed' };
+  }
+  if (norm === 'rejected') {
+    return { label: 'Rejected', tone: 'red', key: 'rejected' };
+  }
+  if (norm === 'needs_review') {
+    return { label: 'Needs review', tone: 'amber', key: 'needs_review' };
+  }
+  return { label: 'Needs review', tone: 'amber', key: 'needs_review' };
+}
+
+export function formatActorName(decidedBy, currentUser = null) {
+  if (!decidedBy || decidedBy === 'system') return 'Auto';
+  const raw = String(decidedBy).trim();
+  if (
+    currentUser &&
+    (raw === currentUser.email || raw === currentUser.displayName || raw === currentUser.uid)
+  ) {
+    return 'you';
+  }
+  if (raw.includes('@')) {
+    return raw.split('@')[0];
+  }
+  return raw;
+}
+
+export function getDecisionSourceLabel(decisionSource, decidedBy, currentUser = null) {
+  if (decisionSource === 'user') {
+    return `By ${formatActorName(decidedBy, currentUser)}`;
+  }
+  return 'Auto';
+}
+
+export function extractReceiptDecision(item) {
+  if (!item || typeof item !== 'object') {
+    return {
+      hasDecisionFields: false,
+      systemDecision: null,
+      finalDecision: 'needs_review',
+      decisionSource: 'system',
+      decisionReasons: [],
+      decidedBy: null,
+      decidedAt: null,
+      decisionNote: null,
+      rulesVersion: null,
+      duplicateOf: null,
+      spotCheck: false,
+      shadowMode: false,
+      isOverridden: false,
+    };
+  }
+  const rec = item.receipt && typeof item.receipt === 'object' ? item.receipt : {};
+  const systemDecision = item.system_decision ?? rec.system_decision ?? null;
+  const finalDecision = item.final_decision ?? rec.final_decision ?? null;
+  const decisionSource = item.decision_source ?? rec.decision_source ?? 'system';
+  const decisionReasons = Array.isArray(item.decision_reasons)
+    ? item.decision_reasons
+    : Array.isArray(rec.decision_reasons)
+    ? rec.decision_reasons
+    : [];
+  const decidedBy = item.decided_by ?? rec.decided_by ?? null;
+  const decidedAt = item.decided_at ?? rec.decided_at ?? null;
+  const decisionNote = item.decision_note ?? item.review_note ?? rec.decision_note ?? null;
+  const rulesVersion = item.rules_version ?? rec.rules_version ?? null;
+  const duplicateOf = item.duplicate_of ?? rec.duplicate_of ?? null;
+  const spotCheck = Boolean(item.spot_check ?? rec.spot_check);
+  const shadowMode = Boolean(item.shadow_mode ?? rec.shadow_mode);
+  const hasDecisionFields = finalDecision !== null && systemDecision !== null;
+  const effectiveFinal = finalDecision || 'needs_review';
+  const isOverridden =
+    decisionSource === 'user' && Boolean(systemDecision) && effectiveFinal !== systemDecision;
+
+  return {
+    hasDecisionFields,
+    systemDecision,
+    finalDecision: effectiveFinal,
+    decisionSource,
+    decisionReasons,
+    decidedBy,
+    decidedAt,
+    decisionNote,
+    rulesVersion,
+    duplicateOf,
+    spotCheck,
+    shadowMode,
+    isOverridden,
+  };
+}
+
+export function isMissingDecisionEndpointError(err) {
+  return err?.status === 404 || err?.status === 405;
+}
