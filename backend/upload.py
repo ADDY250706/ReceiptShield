@@ -1,16 +1,14 @@
-
 from pathlib import Path
 from uuid import uuid4
 import hashlib
 
 from fastapi import UploadFile, HTTPException
 
-
-# Project root: D:\ReceiptShield
-PROJECT_ROOT = Path(__file__).resolve().parent.parent
-
-# Original receipts are stored outside the frontend.
-UPLOAD_DIR = PROJECT_ROOT / "storage" / "originals"
+from backend.storage import (
+    build_storage_key,
+    save_receipt_bytes,
+    LOCAL_ORIGINALS_DIR,
+)
 
 MAX_FILE_SIZE = 10 * 1024 * 1024  # 10 MB
 CHUNK_SIZE = 64 * 1024
@@ -37,14 +35,10 @@ ALLOWED_TYPES = {
 }
 
 
-async def save_receipt(file: UploadFile) -> dict:
+async def save_receipt(file: UploadFile, user_id: str) -> dict:
     """
-    Validate and permanently store an uploaded receipt.
-
-    Returns metadata about the saved original.
-    Does not modify the uploaded file.
+    Validate and store an uploaded receipt in persistent storage (Firebase or local disk).
     """
-
     if not file.filename:
         raise HTTPException(
             status_code=400,
@@ -61,16 +55,12 @@ async def save_receipt(file: UploadFile) -> dict:
 
     file_bytes = bytearray()
 
-    # Read in chunks and enforce the size limit independently
-    # of the request's Content-Length header.
     while True:
         chunk = await file.read(CHUNK_SIZE)
-
         if not chunk:
             break
 
         file_bytes.extend(chunk)
-
         if len(file_bytes) > MAX_FILE_SIZE:
             raise HTTPException(
                 status_code=413,
@@ -86,7 +76,6 @@ async def save_receipt(file: UploadFile) -> dict:
     file_bytes = bytes(file_bytes)
     file_info = ALLOWED_TYPES[extension]
 
-    # Validate the actual file signature, not just its extension.
     if not file_info["signature"](file_bytes):
         raise HTTPException(
             status_code=415,
@@ -94,18 +83,15 @@ async def save_receipt(file: UploadFile) -> dict:
         )
 
     receipt_id = uuid4().hex
-    stored_filename = f"{receipt_id}{extension}"
-
-    UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
-
-    stored_path = UPLOAD_DIR / stored_filename
+    storage_key = build_storage_key(user_id, receipt_id, extension)
 
     try:
-        # Exclusive creation prevents accidental overwriting.
-        with stored_path.open("xb") as destination:
-            destination.write(file_bytes)
-
-    except OSError:
+        save_receipt_bytes(
+            file_bytes=file_bytes,
+            storage_key=storage_key,
+            content_type=file_info["mime"],
+        )
+    except Exception:
         raise HTTPException(
             status_code=500,
             detail="Unable to store uploaded receipt."
@@ -115,9 +101,10 @@ async def save_receipt(file: UploadFile) -> dict:
 
     return {
         "receipt_id": receipt_id,
+        "extension": extension,
         "original_filename": file.filename,
-        "stored_filename": stored_filename,
-        "stored_path": str(stored_path),
+        "stored_filename": storage_key,
+        "stored_path": str(LOCAL_ORIGINALS_DIR / f"{receipt_id}{extension}"),
         "file_type": file_info["mime"],
         "file_size": len(file_bytes),
         "sha256": sha256_hash,

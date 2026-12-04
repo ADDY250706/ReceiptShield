@@ -1,5 +1,6 @@
 from datetime import date as dt_date, datetime, timedelta, timezone
 import json
+import os
 from pathlib import Path
 import sqlite3
 
@@ -8,7 +9,8 @@ from backend.currency import to_minor_units, validate_currency_code
 from backend.decision_engine import evaluate_system_decision
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
-DB_PATH = PROJECT_ROOT / "storage" / "receiptshield.db"
+CUSTOM_DB_PATH = os.getenv("SQLITE_DB_PATH", "").strip()
+DB_PATH = Path(CUSTOM_DB_PATH) if CUSTOM_DB_PATH else (PROJECT_ROOT / "storage" / "receiptshield.db")
 
 
 def get_connection():
@@ -2001,3 +2003,28 @@ def get_dashboard_stats(user_id: str):
             counts["needs_review"] += 1
 
     return counts
+
+def delete_receipt(receipt_id: str, user_id: str) -> dict | None:
+    """Delete a receipt owned by user_id and return the deleted record, or None if not found."""
+    with get_connection() as connection:
+        row = connection.execute(
+            """
+            SELECT receipt_id, user_id, stored_filename, original_filename
+            FROM receipts
+            WHERE receipt_id = ? AND user_id = ?
+            """,
+            (receipt_id, user_id),
+        ).fetchone()
+
+        if row is None:
+            return None
+
+        connection.execute(
+            """
+            DELETE FROM receipts
+            WHERE receipt_id = ? AND user_id = ?
+            """,
+            (receipt_id, user_id),
+        )
+
+    return dict(row)

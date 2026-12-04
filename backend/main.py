@@ -31,6 +31,7 @@ from backend.database import (
     mark_receipt_paid_out,
     list_receipts,
     query_receipts,
+    delete_receipt,
     get_receipt,
     get_receipt_by_id,
     get_dashboard_stats,
@@ -39,6 +40,12 @@ from backend.database import (
     get_stats_flag_reasons,
     _extract_item_flag_reasons,
 )
+from backend.storage import (
+    materialize_for_ai,
+    read_receipt_bytes,
+    delete_receipt_bytes,
+)
+
 from backend.decision_engine import evaluate_system_decision
 from backend.models import (
     BulkDecisionRequest,
@@ -375,6 +382,8 @@ async def analyze_uploaded_receipt(
         return await _run_analyze_pipeline(upload_data, user_id)
 
     except HTTPException:
+        # Clean up stored file if a known HTTPException happens mid-pipeline
+        delete_receipt_bytes(upload_data)
         raise
 
     except Exception as exc:
@@ -396,7 +405,7 @@ async def analyze_uploaded_receipt_stream(
 ):
     user_id = user["uid"]
     t_up0 = time.perf_counter()
-    upload_data = await save_receipt(file)
+    upload_data = await save_receipt(file, user_id)
     upload_ms = round((time.perf_counter() - t_up0) * 1000, 1)
 
     loop = asyncio.get_running_loop()
@@ -415,8 +424,7 @@ async def analyze_uploaded_receipt_stream(
             payload = await _run_analyze_pipeline(upload_data, user_id, emit_stage=_emit_stage)
             _enqueue("result", payload)
         except Exception as exc:
-            stored_path = Path(upload_data["stored_path"])
-            stored_path.unlink(missing_ok=True)
+            delete_receipt_bytes(upload_data.get("stored_filename") or "")
             print(f"Streaming receipt analysis failed: {type(exc).__name__}: {exc}")
             detail = exc.detail if isinstance(exc, HTTPException) else "Receipt analysis failed. Please try again."
             _enqueue("error", {"detail": str(detail)})
@@ -1179,23 +1187,20 @@ async def receipt_original_file(
     receipt_id: str,
     user: dict = Depends(get_current_user),
 ):
-    record = get_receipt(receipt_id, user["uid"])
+    record = _get_owned_receipt_or_raise(receipt_id, user)
+    file_bytes = read_receipt_bytes(record["stored_filename"])
 
-    if record is None:
-        raise HTTPException(status_code=404, detail="Receipt not found.")
-
-    originals_dir = (PROJECT_ROOT / "storage" / "originals").resolve()
-    file_path = (originals_dir / record["stored_filename"]).resolve()
-
-    # Ensure the stored path cannot escape the originals directory.
-    if file_path.parent != originals_dir or not file_path.is_file():
+    if file_bytes is None:
         raise HTTPException(status_code=404, detail="Receipt file not found.")
 
-    return FileResponse(
-        path=file_path,
+    return Response(
+        content=file_bytes,
         media_type=record["file_type"],
-        filename=record["original_filename"],
+        headers={
+            "Content-Disposition": f'inline; filename="{record["original_filename"]}"'
+        },
     )
+
 
 
 @api_router.get("/receipts/{receipt_id}/report")
@@ -1228,5 +1233,23 @@ async def receipt_audit_report(
             )
         },
     )
+
+@api_router.delete("/receipts/{receipt_id}")
+async def remove_receipt(
+    receipt_id: str,
+    user: dict = Depends(get_current_user),
+):
+    _get_owned_receipt_or_raise(receipt_id, user)
+    deleted = delete_receipt(receipt_id, user["uid"])
+    if deleted is None:
+        raise HTTPException(status_code=404, detail="Receipt not found.")
+
+    delete_receipt_bytes(deleted.get("stored_filename") or "")
+
+    return {
+        "deleted": True,
+        "receipt_id": receipt_id,
+    }
+
 
 app.include_router(api_router)
