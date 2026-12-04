@@ -1,12 +1,14 @@
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import json
 import os
 import re
 import sys
+import threading
 import time
 from pathlib import Path
-from typing import Any, Union
+from typing import Any, Callable, Union
 
 import cv2
 import numpy as np
@@ -35,8 +37,15 @@ load_dotenv()
 
 PRIMARY_MODEL = "gemini-3.5-flash-lite"
 FALLBACK_MODELS = [
-    "gemini-3.8-flash",
+    "gemini-3.1-flash-lite",
+    "gemini-3.5-flash",
 ]
+VISION_MAX_DIMENSION = 1280
+VISION_JPEG_QUALITY = 85
+GEMINI_PRIMARY_TIMEOUT_MS = 14000
+GEMINI_FALLBACK_TIMEOUT_MS = 22000
+_CLIENT_LOCK = threading.Lock()
+_CACHED_CLIENT: genai.Client | None = None
 
 
 PROMPT = """
@@ -242,23 +251,70 @@ def extract_json_object(raw_text: str) -> dict[str, Any]:
 
 
 def get_gemini_client() -> genai.Client:
-    api_key = os.getenv("GEMINI_API_KEY") or os.getenv("GOOGLE_API_KEY")
-    if not api_key:
-        raise RuntimeError("Missing GEMINI_API_KEY in .env or environment variables.")
-    return genai.Client(api_key=api_key)
+    global _CACHED_CLIENT
+    if _CACHED_CLIENT is not None:
+        return _CACHED_CLIENT
+    with _CLIENT_LOCK:
+        if _CACHED_CLIENT is None:
+            api_key = os.getenv("GEMINI_API_KEY") or os.getenv("GOOGLE_API_KEY")
+            if not api_key:
+                raise RuntimeError("Missing GEMINI_API_KEY in .env or environment variables.")
+            _CACHED_CLIENT = genai.Client(api_key=api_key)
+    return _CACHED_CLIENT
 
 
-def extract_receipt_with_gemini(image: np.ndarray) -> dict[str, Any]:
-    """Send the receipt image to Gemini Vision and get structured JSON."""
+def _prepare_vision_jpeg(
+    image: np.ndarray,
+    *,
+    max_dim: int = VISION_MAX_DIMENSION,
+    quality: int = VISION_JPEG_QUALITY,
+) -> bytes:
+    """Create a bandwidth-optimized JPEG copy for Gemini Vision without mutating original pixels."""
+    h, w = image.shape[:2]
+    scale = min(1.0, float(max_dim) / float(max(h, w))) if max(h, w) > max_dim else 1.0
+    if scale < 1.0:
+        resized = cv2.resize(
+            image,
+            (max(1, int(round(w * scale))), max(1, int(round(h * scale)))),
+            interpolation=cv2.INTER_AREA,
+        )
+    else:
+        resized = image
+    return encode_image_jpeg(resized, quality=quality)
+
+
+def extract_receipt_with_gemini(
+    image: np.ndarray,
+    *,
+    prepared_jpeg: bytes | None = None,
+) -> dict[str, Any]:
+    """Send the receipt image to Gemini Vision and get structured JSON with bounded latency."""
     client = get_gemini_client()
-    image_bytes = encode_image_jpeg(image, quality=92)
+    image_bytes = prepared_jpeg if prepared_jpeg is not None else _prepare_vision_jpeg(image)
 
     models_to_try = [PRIMARY_MODEL] + [m for m in FALLBACK_MODELS if m != PRIMARY_MODEL]
     last_error = None
 
-    for model_name in models_to_try:
-        for attempt in range(2):
+    for idx, model_name in enumerate(models_to_try):
+        req_timeout_ms = (
+            GEMINI_PRIMARY_TIMEOUT_MS if idx == 0 else GEMINI_FALLBACK_TIMEOUT_MS
+        )
+        http_opts = types.HttpOptions(
+            timeout=req_timeout_ms,
+            retry_options=types.HttpRetryOptions(attempts=1),
+        )
+        for thinking_level in ("MINIMAL", None):
             try:
+                cfg_kwargs: dict[str, Any] = {
+                    "temperature": 0.0,
+                    "response_mime_type": "application/json",
+                    "http_options": http_opts,
+                }
+                if thinking_level is not None:
+                    cfg_kwargs["thinking_config"] = types.ThinkingConfig(
+                        thinking_level=thinking_level
+                    )
+
                 response = client.models.generate_content(
                     model=model_name,
                     contents=[
@@ -268,10 +324,7 @@ def extract_receipt_with_gemini(image: np.ndarray) -> dict[str, Any]:
                         ),
                         PROMPT,
                     ],
-                    config=types.GenerateContentConfig(
-                        temperature=0.0,
-                        response_mime_type="application/json",
-                    ),
+                    config=types.GenerateContentConfig(**cfg_kwargs),
                 )
                 if not response.text:
                     raise RuntimeError(f"{model_name} returned empty response.")
@@ -283,44 +336,109 @@ def extract_receipt_with_gemini(image: np.ndarray) -> dict[str, Any]:
             except Exception as e:
                 last_error = e
                 err_str = str(e)
-                if ("503" in err_str or "UNAVAILABLE" in err_str) and attempt == 0:
-                    print(f"[Warning] {model_name} busy (503), retrying in 2s...")
-                    time.sleep(2)
+                # Retry once without thinking_level only if that specific parameter is rejected
+                if (
+                    thinking_level is not None
+                    and "thinking" in err_str.lower()
+                    and "400" in err_str
+                ):
                     continue
-                print(f"[Warning] {model_name} unavailable ({e}), trying next...")
+                print(f"[Warning] {model_name} unavailable ({type(e).__name__}), failing over...")
                 break
 
     raise RuntimeError(f"All Gemini models failed. Last error: {last_error}")
-
 
 
 def process_receipt(
     image_source: ImageInput,
     filename: str | None = None,
     save_artifacts: bool = False,
+    on_stage: Callable[[str, str, dict[str, Any] | None], None] | None = None,
 ) -> dict[str, Any]:
     """
     Full ReceiptShield AI pipeline:
       1. Load original image or render PDF pages (keeping original pixels intact for forensics)
-      2. Run Gemini Vision structured extraction
-      3. Normalize and validate extracted fields
-      4. Run pixel-level tampering detection on the unmodified original image
+      2. Prepare a compact JPEG copy for Gemini Vision (skipping unused denoising unless save_artifacts=True)
+      3. Run Gemini Vision structured extraction AND pixel-level tampering detection concurrently
+      4. Normalize and validate extracted fields
     """
+    def _emit(stage: str, status: str, meta: dict[str, Any] | None = None) -> None:
+        if on_stage is not None:
+            try:
+                on_stage(stage, status, meta)
+            except Exception:
+                pass
+
+    t_prep0 = time.perf_counter()
     original, is_pdf = load_image(image_source, filename=filename)
-    preprocessed = preprocess_for_ocr(original)
-
     if save_artifacts:
+        preprocessed = preprocess_for_ocr(original)
         cv2.imwrite("preprocessed_preview.jpg", preprocessed)
+    vision_jpeg = _prepare_vision_jpeg(original)
+    _emit(
+        "preprocessing",
+        "done",
+        {
+            "duration_ms": round((time.perf_counter() - t_prep0) * 1000, 1),
+            "width": int(original.shape[1]),
+            "height": int(original.shape[0]),
+            "vision_bytes": len(vision_jpeg),
+        },
+    )
 
-    raw_gemini_json = extract_receipt_with_gemini(original)
-    structured_output = parse_receipt(raw_gemini_json)
+    _emit("extracting", "active", None)
+    _emit("tampering", "active", None)
 
-    tampering_report = analyze_tampering(original)
-    if is_pdf:
-        tampering_report.setdefault("warnings", []).append(
-            "PDF upload was rendered to an image prior to pixel forensics; JPEG compression indicators may differ from camera photos."
-        )
+    structured_output: dict[str, Any] | None = None
+    tampering_report: dict[str, Any] | None = None
 
+    def _run_extraction() -> dict[str, Any]:
+        t0 = time.perf_counter()
+        raw_json = extract_receipt_with_gemini(original, prepared_jpeg=vision_jpeg)
+        parsed = parse_receipt(raw_json)
+        return {
+            "parsed": parsed,
+            "duration_ms": round((time.perf_counter() - t0) * 1000, 1),
+            "model": raw_json.get("_model_used"),
+        }
+
+    def _run_tampering() -> dict[str, Any]:
+        t0 = time.perf_counter()
+        rep = analyze_tampering(original)
+        if is_pdf:
+            rep.setdefault("warnings", []).append(
+                "PDF upload was rendered to an image prior to pixel forensics; JPEG compression indicators may differ from camera photos."
+            )
+        return {
+            "report": rep,
+            "duration_ms": round((time.perf_counter() - t0) * 1000, 1),
+        }
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        ext_future = pool.submit(_run_extraction)
+        tamp_future = pool.submit(_run_tampering)
+        for fut in as_completed([ext_future, tamp_future]):
+            if fut is ext_future:
+                ext_res = fut.result()
+                structured_output = ext_res["parsed"]
+                _emit(
+                    "extracting",
+                    "done",
+                    {
+                        "duration_ms": ext_res["duration_ms"],
+                        "model": ext_res["model"],
+                    },
+                )
+            else:
+                tamp_res = fut.result()
+                tampering_report = tamp_res["report"]
+                _emit(
+                    "tampering",
+                    "done",
+                    {"duration_ms": tamp_res["duration_ms"]},
+                )
+
+    assert structured_output is not None and tampering_report is not None
     structured_output["tampering_analysis"] = tampering_report
     structured_output["source_metadata"] = {
         "filename": filename or (str(image_source) if isinstance(image_source, (str, Path)) else None),

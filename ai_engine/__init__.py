@@ -5,7 +5,7 @@ Exposes the unified `analyze_receipt` entry point for the backend service.
 """
 
 from pathlib import Path
-from typing import Any, Dict, Union
+from typing import Any, Callable, Dict, Union
 import numpy as np
 
 from .image_preprocessing import process_receipt
@@ -19,6 +19,7 @@ def analyze_receipt(
     image_source: ImageInput,
     filename: str | None = None,
     save_artifacts: bool = False,
+    on_stage: Callable[[str, str, dict[str, Any] | None], None] | None = None,
 ) -> Dict[str, Any]:
     """
     Run the full ReceiptShield AI analysis pipeline on an uploaded receipt.
@@ -45,6 +46,7 @@ def analyze_receipt(
         image_source=image_source,
         filename=filename,
         save_artifacts=save_artifacts,
+        on_stage=on_stage,
     )
 
 
