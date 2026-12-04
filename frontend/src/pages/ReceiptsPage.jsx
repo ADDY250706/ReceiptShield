@@ -416,11 +416,6 @@ export default function ReceiptsPage() {
     <AppShell
       title="Receipts"
       subtitle="Filter, inspect, and resolve receipts across verification states."
-      headerActions={
-        <Link to="/upload" className="rs-btn-primary !py-2 !px-4 text-[13px]">
-          Upload receipt
-        </Link>
-      }
     >
       <div className="space-y-5">
         <div role="status" className="sr-only">
@@ -484,7 +479,9 @@ export default function ReceiptsPage() {
                 aria-expanded={filtersExpanded}
                 onClick={() => setFiltersExpanded((v) => !v)}
                 className={`rs-btn-secondary !py-2 !px-3.5 text-[13px] ${
-                  activeFilterCount > 0 ? 'border-primary/50 text-primary' : ''
+                  activeFilterCount > 0
+                    ? 'border-primary/50 text-primary dark:text-active-nav-text'
+                    : ''
                 }`}
               >
                 <SlidersHorizontal className="h-4 w-4" aria-hidden="true" />
@@ -621,7 +618,7 @@ export default function ReceiptsPage() {
                 <button
                   type="button"
                   onClick={handleClearFilters}
-                  className="text-[13px] font-semibold text-primary hover:underline px-2 py-1"
+                  className="text-[13px] font-semibold text-primary dark:text-active-nav-text hover:underline px-2 py-1"
                 >
                   Clear filters
                 </button>
@@ -951,7 +948,7 @@ export default function ReceiptsPage() {
                           <button
                             type="button"
                             onClick={() => setDrawerReceiptId(row.receipt_id)}
-                            className="text-left text-[15px] font-bold text-ink hover:text-primary truncate block w-full"
+                            className="text-left text-[15px] font-bold text-ink hover:text-primary dark:hover:text-active-nav-text truncate block w-full"
                           >
                             {row.merchant || 'Not found'}
                           </button>
@@ -984,7 +981,7 @@ export default function ReceiptsPage() {
                       </div>
                       <Link
                         to={`/receipts/${row.receipt_id}`}
-                        className="text-[12px] font-semibold text-primary hover:underline"
+                        className="text-[12px] font-semibold text-primary dark:text-active-nav-text hover:underline"
                       >
                         Details
                       </Link>
@@ -1232,7 +1229,7 @@ export default function ReceiptsPage() {
                                   className="w-full flex items-center gap-2 rounded-[10px] px-3 py-2 text-ink hover:bg-soft"
                                 >
                                   <ExternalLink
-                                    className="h-4 w-4 text-primary"
+                                    className="h-4 w-4 text-primary dark:text-active-nav-text"
                                     aria-hidden="true"
                                   />
                                   Open original
@@ -1360,7 +1357,9 @@ function SortTh({ colKey, label, currentSort, onSort }) {
       >
         <span>{label}</span>
         <Icon
-          className={`h-3.5 w-3.5 shrink-0 ${ariaSort ? 'text-primary' : 'opacity-50'}`}
+          className={`h-3.5 w-3.5 shrink-0 ${
+            ariaSort ? 'text-primary dark:text-active-nav-text' : 'opacity-50'
+          }`}
           aria-hidden="true"
         />
       </button>

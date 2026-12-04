@@ -219,7 +219,7 @@ export default function DashboardPage() {
       count: attention?.spot_checks,
       to: '/receipts?flag_reason=spot_check',
       icon: Eye,
-      toneClass: 'bg-soft text-primary',
+      toneClass: 'bg-soft text-primary dark:text-active-nav-text',
     },
   ];
 
@@ -381,7 +381,7 @@ export default function DashboardPage() {
           <div className="rs-card p-5">
             <div className="flex items-center justify-between gap-2">
               <p className="text-[13px] font-medium text-muted">Receipts checked</p>
-              <span className="h-8 w-8 rounded-[10px] bg-soft text-primary flex items-center justify-center">
+              <span className="h-8 w-8 rounded-[10px] bg-soft text-primary dark:text-active-nav-text flex items-center justify-center">
                 <FileSearch className="h-4 w-4" aria-hidden="true" />
               </span>
             </div>
@@ -547,14 +547,14 @@ export default function DashboardPage() {
           >
             <div className="flex items-center justify-between gap-3">
               <div className="flex items-center gap-2">
-                <Flag className="h-4 w-4 text-primary" aria-hidden="true" />
+                <Flag className="h-4 w-4 text-primary dark:text-active-nav-text" aria-hidden="true" />
                 <h2 id="flag-reasons-heading" className="text-[16px] font-bold text-ink">
                   Top flag reasons
                 </h2>
               </div>
               <Link
                 to="/receipts?status=needs_review"
-                className="text-[13px] font-semibold text-primary hover:underline"
+                className="text-[13px] font-semibold text-primary dark:text-active-nav-text hover:underline"
               >
                 Explore all
               </Link>
@@ -609,7 +609,7 @@ export default function DashboardPage() {
             aria-labelledby="spend-currency-heading"
           >
             <div className="flex items-center gap-2">
-              <Wallet className="h-4 w-4 text-primary" aria-hidden="true" />
+              <Wallet className="h-4 w-4 text-primary dark:text-active-nav-text" aria-hidden="true" />
               <h2 id="spend-currency-heading" className="text-[16px] font-bold text-ink">
                 Spend by currency
               </h2>
@@ -678,7 +678,7 @@ export default function DashboardPage() {
               </h2>
               <Link
                 to="/receipts?status=needs_review"
-                className="text-[13px] font-semibold text-primary hover:underline inline-flex items-center gap-1"
+                className="text-[13px] font-semibold text-primary dark:text-active-nav-text hover:underline inline-flex items-center gap-1"
               >
                 View all
                 <ArrowRight className="h-3.5 w-3.5" aria-hidden="true" />
@@ -749,7 +749,7 @@ export default function DashboardPage() {
               </h2>
               <Link
                 to="/receipts"
-                className="text-[13px] font-semibold text-primary hover:underline inline-flex items-center gap-1"
+                className="text-[13px] font-semibold text-primary dark:text-active-nav-text hover:underline inline-flex items-center gap-1"
               >
                 View all
                 <ArrowRight className="h-3.5 w-3.5" aria-hidden="true" />
