@@ -51,6 +51,8 @@ Return ONLY a valid JSON object matching this exact schema:
   "time": string | null,
   "currency": string | null,
   "subtotal": number | null,
+  "discount": number | null,
+  "tax_rate": string | null,
   "tax": number | null,
   "tip": number | null,
   "total": number | null,
@@ -68,6 +70,7 @@ Return ONLY a valid JSON object matching this exact schema:
     "merchant_name": number,
     "receipt_number": number,
     "date": number,
+    "currency": number,
     "subtotal": number,
     "tax": number,
     "total": number
@@ -77,6 +80,10 @@ Return ONLY a valid JSON object matching this exact schema:
 Rules:
 - Read carefully from the receipt image.
 - Use null if a field is genuinely missing or unreadable.
+- Currency inference (return ISO 4217 3-letter code like "USD", "INR", "GBP", "EUR", "CAD", "AUD"):
+  * Use currency symbols AND contextual cues together: phone country codes (e.g., +1 -> USD/CAD, +91 -> INR, +44 -> GBP), merchant address/city/state/postal code (e.g., US state/ZIP -> USD, Indian city/PIN/GSTIN -> INR), and tax labels (e.g., "Sales Tax" or "TAX 4%" with $ / +1 -> USD; "GST", "CGST", "SGST", "IGST" -> INR; "VAT" -> GBP/EUR).
+  * When symbol + country/phone/address/tax cues clearly agree (such as "$" with "+1 (609)" or a US address), set "currency" to "USD" with high confidence (>= 0.90).
+  * Only lower "currency" confidence (< 0.75) or return null when "$" or amounts appear with NO country, phone, address, or regional tax cues to distinguish USD vs CAD/AUD/SGD.
 - Use numeric values (floats) for amounts, prices, and quantities, NOT strings.
 - Date format: YYYY-MM-DD if clear, otherwise keep the exact date string from the receipt.
 - Confidence values must be between 0.0 and 1.0.

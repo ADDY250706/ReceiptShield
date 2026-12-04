@@ -200,6 +200,42 @@ def parse_items(raw_items: Any, warnings: List[str]) -> List[Dict[str, Any]]:
 
     return parsed_items
 
+def standardize_currency(raw_val: Any, raw_data: Dict[str, Any]) -> Optional[str]:
+    """Normalize ISO 4217 currency code or infer from raw_text cues if omitted."""
+    cleaned = normalize_null(raw_val)
+    if cleaned is not None:
+        upper = cleaned.upper().strip()
+        symbol_map = {
+            "₹": "INR", "RS": "INR", "RS.": "INR", "INR": "INR",
+            "US$": "USD", "USD": "USD",
+            "£": "GBP", "GBP": "GBP",
+            "€": "EUR", "EUR": "EUR",
+            "CA$": "CAD", "CAD": "CAD",
+            "A$": "AUD", "AUD": "AUD",
+        }
+        if upper in symbol_map:
+            return symbol_map[upper]
+        if len(upper) == 3 and upper.isalpha():
+            return upper
+
+    # Fallback inference from raw_text when currency is null or bare "$"
+    raw_text = str(raw_data.get("raw_text") or "")
+    text_upper = raw_text.upper()
+    if any(k in text_upper for k in ("₹", "RS.", "GSTIN", "CGST", "SGST", "IGST", "+91")):
+        return "INR"
+    if "$" in raw_text or cleaned == "$":
+        if any(k in text_upper for k in ("+1", "USA", "UNITED STATES", "SALES TAX", "NJ ", "NY ", "CA ", "TX ", "FL ")):
+            return "USD"
+        if any(k in text_upper for k in ("CANADA", "HST", "PST", "GST/HST", "ON ", "BC ", "AB ")):
+            return "CAD"
+        if any(k in text_upper for k in ("AUSTRALIA", "ABN", "NSW ", "VIC ", "QLD ")):
+            return "AUD"
+    if "£" in raw_text or "+44" in raw_text:
+        return "GBP"
+    if "€" in raw_text:
+        return "EUR"
+    return None
+
 
 def parse_receipt(raw_data: Dict[str, Any]) -> Dict[str, Any]:
     """
@@ -216,6 +252,8 @@ def parse_receipt(raw_data: Dict[str, Any]) -> Dict[str, Any]:
     receipt_number = standardize_receipt_number(raw_data.get("receipt_number"))
     date = standardize_date(raw_data.get("date"), warnings)
     time_val = standardize_time(raw_data.get("time"), warnings)
+    currency = standardize_currency(raw_data.get("currency"), raw_data)
+
 
     subtotal = parse_monetary(raw_data.get("subtotal"), "subtotal", warnings)
     discount = parse_monetary(raw_data.get("discount"), "discount", warnings)
@@ -264,6 +302,7 @@ def parse_receipt(raw_data: Dict[str, Any]) -> Dict[str, Any]:
         "receipt_number": receipt_number,
         "date": date,
         "time": time_val,
+        "currency": currency,
         "subtotal": subtotal,
         "discount": discount,
         "tax_rate": tax_rate,
