@@ -1,8 +1,9 @@
 {
   "merchant": "Quick 73 Smoke City Market",
-  "receipt_number": "234673-#1",
+  "receipt_number": "234673",
   "date": "Jun 26, 15",
   "time": "16:55",
+  "currency": "USD",
   "subtotal": 59.11,
   "discount": null,
   "tax_rate": null,
@@ -12,7 +13,7 @@
   "payment_method": "Wells Fargo",
   "items": [
     {
-      "description": "Beef Ribs Weight: 1.89 lbs @ $19.50/lbs",
+      "description": "Beef Ribs",
       "quantity": 1.0,
       "unit_price": 36.86,
       "total_price": 36.86
@@ -55,12 +56,13 @@
     }
   ],
   "confidence": {
-    "merchant": 0.99,
-    "receipt_number": 0.95,
-    "date": 0.98,
-    "subtotal": 0.99,
-    "tax": 0.99,
-    "total": 0.99
+    "merchant": 0.95,
+    "receipt_number": 0.9,
+    "date": 0.9,
+    "currency": 0.95,
+    "subtotal": 0.95,
+    "tax": 0.95,
+    "total": 0.95
   },
   "uncertain_fields": [],
   "parser_metadata": {
