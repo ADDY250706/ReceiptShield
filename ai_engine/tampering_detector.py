@@ -30,6 +30,7 @@ from typing import Any
 
 import cv2
 import numpy as np
+from PIL import Image, ImageOps
 
 
 # ---------------------------------------------------------------------------
@@ -41,29 +42,46 @@ GRID_COLS = 8
 MAX_SUSPICIOUS_REGIONS = 8
 ELA_JPEG_QUALITY = 90
 
-# Conservative thresholds: these are heuristics and should be validated on
-# genuine, recompressed and deliberately edited samples from your dataset.
+# Conservative thresholds: reduce false positives on genuine smartphone photos
 ELA_Z_THRESHOLD = 3.5
-ELA_MIN_ABSOLUTE_DELTA = 2.0
-NOISE_MIN_BACKGROUND_PIXELS = 100
-NOISE_MIN_MEDIAN = 1.0
-NOISE_SMOOTH_RATIO = 0.30
-NOISE_Z_THRESHOLD = 4.0
+ELA_MIN_ABSOLUTE_DELTA = 1.9
+NOISE_MIN_BACKGROUND_PIXELS = 120
+NOISE_MIN_MEDIAN = 1.2
+NOISE_SMOOTH_RATIO = 0.22
+NOISE_Z_THRESHOLD = 4.8
 COPY_MOVE_MIN_MATCHES = 8
 COPY_MOVE_MIN_REGION_SIDE = 24
 COPY_MOVE_MIN_DISTANCE_FRACTION = 0.06
 COPY_MOVE_RATIO_TEST = 0.72
 COPY_MOVE_DISPLACEMENT_TOLERANCE = 8.0
+ROI_MIN_CELL_OVERLAP = 0.70
 
 
-def _as_bgr_image(image_or_path: Any) -> np.ndarray:
-    """Load a path or normalize an ndarray to a valid 8-bit BGR image."""
+def _load_image_and_orientation(image_or_path: Any) -> tuple[np.ndarray, int]:
+    """Load an image, apply EXIF rotation so pixels match UI display, and return (BGR, orientation)."""
+    exif_orientation = 1
+
     if isinstance(image_or_path, (str, Path)):
         path = Path(image_or_path)
         if not path.is_file():
             raise FileNotFoundError(f"Image not found: {path}")
-        raw = np.fromfile(str(path), dtype=np.uint8)
-        image = cv2.imdecode(raw, cv2.IMREAD_UNCHANGED)
+        try:
+            with Image.open(path) as pil_img:
+                exif = pil_img.getexif()
+                if exif:
+                    exif_orientation = int(exif.get(274, 1) or 1)
+                transposed = ImageOps.exif_transpose(pil_img)
+                if transposed.mode == "RGBA":
+                    rgb = transposed.convert("RGB")
+                    image = cv2.cvtColor(np.asarray(rgb, dtype=np.uint8), cv2.COLOR_RGB2BGR)
+                elif transposed.mode == "L":
+                    image = cv2.cvtColor(np.asarray(transposed, dtype=np.uint8), cv2.COLOR_GRAY2BGR)
+                else:
+                    rgb = transposed.convert("RGB")
+                    image = cv2.cvtColor(np.asarray(rgb, dtype=np.uint8), cv2.COLOR_RGB2BGR)
+        except Exception:
+            raw = np.fromfile(str(path), dtype=np.uint8)
+            image = cv2.imdecode(raw, cv2.IMREAD_COLOR)
     else:
         image = np.asarray(image_or_path) if image_or_path is not None else None
 
@@ -84,7 +102,78 @@ def _as_bgr_image(image_or_path: Any) -> np.ndarray:
     if h < 32 or w < 32:
         raise ValueError("Image is too small for reliable visual analysis (minimum 32x32).")
 
-    return np.ascontiguousarray(image)
+    return np.ascontiguousarray(image), exif_orientation
+
+
+def _as_bgr_image(image_or_path: Any) -> np.ndarray:
+    """Load a path or normalize an ndarray to an EXIF-oriented 8-bit BGR image."""
+    image, _ = _load_image_and_orientation(image_or_path)
+    return image
+
+
+def _detect_receipt_roi(image: np.ndarray) -> tuple[tuple[int, int, int, int], np.ndarray]:
+    """
+    Detect the bright receipt paper area and return (bbox_xyxy, uint8 binary mask).
+    Falls back to the full frame when the receipt already fills most of the cropped image.
+    """
+    h, w = image.shape[:2]
+    full_mask = np.full((h, w), 255, dtype=np.uint8)
+    gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
+    blur = cv2.GaussianBlur(gray, (9, 9), 0)
+
+    border_px = max(4, min(h, w) // 25)
+    top = blur[:border_px, :].ravel()
+    bottom = blur[h - border_px :, :].ravel()
+    left = blur[:, :border_px].ravel()
+    right = blur[:, w - border_px :].ravel()
+    border_median = float(np.median(np.concatenate([top, bottom, left, right])))
+
+    q20, q80 = np.percentile(blur, [20, 80])
+    # Already tight-cropped on bright receipt paper
+    if border_median >= 175.0 and (q80 - q20) < 60.0:
+        return (0, 0, w, h), full_mask
+
+    if (q80 - q20) < 28.0:
+        return (0, 0, w, h), full_mask
+
+    _, otsu = cv2.threshold(blur, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+    kx = max(13, (w // 28) | 1)
+    ky = max(13, (h // 28) | 1)
+    kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (kx, ky))
+    cleaned = cv2.morphologyEx(otsu, cv2.MORPH_CLOSE, kernel)
+    cleaned = cv2.morphologyEx(cleaned, cv2.MORPH_OPEN, kernel)
+
+    contours, _ = cv2.findContours(cleaned, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    if not contours:
+        return (0, 0, w, h), full_mask
+
+    largest = max(contours, key=cv2.contourArea)
+    area = float(cv2.contourArea(largest))
+    total_area = float(w * h)
+    if not (0.15 * total_area <= area <= 0.94 * total_area):
+        return (0, 0, w, h), full_mask
+
+    roi_mask = np.zeros((h, w), dtype=np.uint8)
+    cv2.drawContours(roi_mask, [largest], -1, 255, thickness=-1)
+    inside_vals = blur[roi_mask > 0]
+    outside_vals = blur[roi_mask == 0]
+    if inside_vals.size == 0 or outside_vals.size == 0:
+        return (0, 0, w, h), full_mask
+    if float(np.median(inside_vals)) - float(np.median(outside_vals)) < 16.0:
+        return (0, 0, w, h), full_mask
+
+    rx, ry, rw, rh = cv2.boundingRect(largest)
+    return (int(rx), int(ry), int(rx + rw), int(ry + rh)), roi_mask
+
+
+def _cell_in_roi(box: tuple[int, int, int, int], roi_mask: np.ndarray | None) -> bool:
+    if roi_mask is None:
+        return True
+    x1, y1, x2, y2 = box
+    patch = roi_mask[y1:y2, x1:x2]
+    if patch.size == 0:
+        return False
+    return (float(np.count_nonzero(patch)) / float(patch.size)) >= ROI_MIN_CELL_OVERLAP
 
 
 def _grid_boxes(height: int, width: int, rows: int = GRID_ROWS, cols: int = GRID_COLS):
@@ -107,11 +196,13 @@ def _robust_z(value: float, median: float, mad: float) -> float:
 
 def _region(indicator: str, box, severity: float, explanation: str) -> dict:
     x1, y1, x2, y2 = [int(v) for v in box]
+    sc = round(float(np.clip(severity, 0.0, 1.0)), 2)
     return {
         "indicator": indicator,
         "bbox": [x1, y1, x2, y2],
         "bbox_format": "xyxy",
-        "severity": round(float(np.clip(severity, 0.0, 1.0)), 2),
+        "severity": sc,
+        "score": sc,
         "explanation": explanation,
     }
 
@@ -120,12 +211,12 @@ def _region(indicator: str, box, severity: float, explanation: str) -> dict:
 # 1. ELA-style JPEG recompression analysis
 # ---------------------------------------------------------------------------
 
-def analyze_ela(image: np.ndarray, quality: int = ELA_JPEG_QUALITY) -> dict:
-    """Compare the image with an in-memory JPEG recompression.
-
-    This method is sensitive to normal JPEG history. A high global score alone
-    never causes a localized tampering classification.
-    """
+def analyze_ela(
+    image: np.ndarray,
+    quality: int = ELA_JPEG_QUALITY,
+    roi_mask: np.ndarray | None = None,
+) -> dict:
+    """Compare the image with an in-memory JPEG recompression inside the receipt ROI."""
     ok, encoded = cv2.imencode(
         ".jpg", image, [int(cv2.IMWRITE_JPEG_QUALITY), int(quality)]
     )
@@ -151,10 +242,23 @@ def analyze_ela(image: np.ndarray, quality: int = ELA_JPEG_QUALITY) -> dict:
     cell_values = []
     cells = []
     for x1, y1, x2, y2 in _grid_boxes(h, w):
+        if not _cell_in_roi((x1, y1, x2, y2), roi_mask):
+            continue
         patch = residual[y1:y2, x1:x2]
-        value = float(np.mean(patch))
+        if roi_mask is not None:
+            mask_patch = roi_mask[y1:y2, x1:x2] > 0
+            value = float(np.mean(patch[mask_patch])) if np.any(mask_patch) else float(np.mean(patch))
+        else:
+            value = float(np.mean(patch))
         cell_values.append(value)
         cells.append((x1, y1, x2, y2, value))
+
+    if len(cell_values) < 6:
+        return {
+            "score": 0.0,
+            "regions": [],
+            "explanation": "Insufficient receipt area for JPEG recompression analysis.",
+        }
 
     median_value = float(np.median(cell_values))
     mad = float(np.median(np.abs(np.asarray(cell_values) - median_value)))
@@ -180,7 +284,7 @@ def analyze_ela(image: np.ndarray, quality: int = ELA_JPEG_QUALITY) -> dict:
 
     score = round(float(np.clip((max_z - 2.0) / 7.0, 0.0, 1.0)), 2)
     if regions:
-        explanation = f"Found {len(regions)} grid cell(s) with elevated recompression residuals; review visually."
+        explanation = f"Found {len(regions)} grid cell(s) within receipt bounds with elevated recompression residuals; review visually."
     elif score >= 0.5:
         explanation = (
             "Elevated global JPEG recompression variation was observed, but no localized "
@@ -196,26 +300,20 @@ def analyze_ela(image: np.ndarray, quality: int = ELA_JPEG_QUALITY) -> dict:
 # 2. Local background texture consistency
 # ---------------------------------------------------------------------------
 
-def analyze_noise_consistency(image: np.ndarray) -> dict:
-    """Look for unusually smooth background patches, masking printed text.
-
-    The earlier version treated high Laplacian variance as a suspicious noise
-    spike. That often flags normal printed characters. This version masks dark
-    text and strong edges, then only reports unusually smooth background cells.
-    It still remains a weak heuristic and may flag naturally blank paper areas.
-    """
+def analyze_noise_consistency(
+    image: np.ndarray,
+    roi_mask: np.ndarray | None = None,
+) -> dict:
+    """Look for unusually smooth background patches inside the receipt ROI, masking printed text."""
     gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
     gray_blur = cv2.GaussianBlur(gray, (3, 3), 0)
 
-    # Identify likely dark print and expand the mask so glyph edges are excluded.
-    # Otsu is used only to mask foreground; it is not a receipt segmentation model.
     _, dark_text = cv2.threshold(
         gray_blur, 0, 255, cv2.THRESH_BINARY_INV + cv2.THRESH_OTSU
     )
     text_kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (5, 5))
     text_mask = cv2.dilate(dark_text, text_kernel, iterations=1)
 
-    # Also exclude strong edges that may not be captured by the dark-text mask.
     gx = cv2.Sobel(gray_blur, cv2.CV_32F, 1, 0, ksize=3)
     gy = cv2.Sobel(gray_blur, cv2.CV_32F, 0, 1, ksize=3)
     gradient = cv2.magnitude(gx, gy)
@@ -225,19 +323,21 @@ def analyze_noise_consistency(image: np.ndarray) -> dict:
 
     excluded = cv2.bitwise_or(text_mask, edge_mask)
     background_mask = cv2.bitwise_not(excluded)
+    if roi_mask is not None:
+        background_mask = cv2.bitwise_and(background_mask, roi_mask)
 
-    # High-pass residual is measured only on pixels considered background.
     lap = np.abs(cv2.Laplacian(gray_blur, cv2.CV_32F, ksize=3))
     h, w = gray.shape
     values = []
     cells = []
 
     for x1, y1, x2, y2 in _grid_boxes(h, w):
+        if not _cell_in_roi((x1, y1, x2, y2), roi_mask):
+            continue
         patch_mask = background_mask[y1:y2, x1:x2] > 0
         if int(np.count_nonzero(patch_mask)) < NOISE_MIN_BACKGROUND_PIXELS:
             continue
         patch_values = lap[y1:y2, x1:x2][patch_mask]
-        # Median absolute high-pass response is less dominated by isolated edges.
         value = float(np.median(patch_values))
         values.append(value)
         cells.append((x1, y1, x2, y2, value))
@@ -294,19 +394,17 @@ def analyze_noise_consistency(image: np.ndarray) -> dict:
 # 3. ORB copy-move candidate detection
 # ---------------------------------------------------------------------------
 
-def analyze_copy_move(image: np.ndarray) -> dict:
-    """Find ORB matches with a consistent spatial displacement.
-
-    Matching descriptors against the same image can produce many accidental
-    pairs. This version filters near-identical locations, applies a ratio test,
-    then requires several matches to share approximately the same displacement.
-    """
+def analyze_copy_move(
+    image: np.ndarray,
+    roi_mask: np.ndarray | None = None,
+) -> dict:
+    """Find ORB matches with a consistent spatial displacement inside the receipt ROI."""
     gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
     h, w = gray.shape
     min_distance = max(25.0, min(h, w) * COPY_MOVE_MIN_DISTANCE_FRACTION)
 
     orb = cv2.ORB_create(nfeatures=1200, scaleFactor=1.2, nlevels=8)
-    keypoints, descriptors = orb.detectAndCompute(gray, None)
+    keypoints, descriptors = orb.detectAndCompute(gray, roi_mask)
     if descriptors is None or len(keypoints) < 12:
         return {
             "score": 0.0,
@@ -461,25 +559,60 @@ def _deduplicate_regions(regions: list[dict], limit: int) -> list[dict]:
     return kept
 
 
+def _merge_adjacent_regions(regions: list[dict], pad: int = 4) -> list[dict]:
+    """Merge touching or overlapping regions of the same indicator into unified boxes."""
+    if not regions:
+        return []
+    merged: list[dict] = []
+    by_indicator: dict[str, list[dict]] = {}
+    for reg in regions:
+        by_indicator.setdefault(reg.get("indicator", "UNKNOWN"), []).append(reg)
+
+    for ind, group in by_indicator.items():
+        pending = [dict(r, bbox=list(r["bbox"])) for r in group]
+        changed = True
+        while changed:
+            changed = False
+            next_list: list[dict] = []
+            while pending:
+                curr = pending.pop(0)
+                cx1, cy1, cx2, cy2 = curr["bbox"]
+                merged_idx = None
+                for i, other in enumerate(pending):
+                    ox1, oy1, ox2, oy2 = other["bbox"]
+                    # Adjacent/touching or overlapping within small tile tolerance
+                    if not (cx2 + pad < ox1 or ox2 + pad < cx1 or cy2 + pad < oy1 or oy2 + pad < cy1):
+                        merged_idx = i
+                        break
+                if merged_idx is not None:
+                    other = pending.pop(merged_idx)
+                    ox1, oy1, ox2, oy2 = other["bbox"]
+                    curr["bbox"] = [min(cx1, ox1), min(cy1, oy1), max(cx2, ox2), max(cy2, oy2)]
+                    curr["severity"] = max(float(curr.get("severity", 0.0)), float(other.get("severity", 0.0)))
+                    curr["score"] = curr["severity"]
+                    changed = True
+                next_list.append(curr)
+            pending = next_list
+        merged.extend(pending)
+    return sorted(merged, key=lambda r: float(r.get("severity", 0.0)), reverse=True)
+
+
 def analyze_tampering(image_or_path) -> dict:
-    """Run experimental visual checks on an original image or image path.
-
-    Returns a JSON-serializable report. All `bbox` values use original-image
-    pixel coordinates and [x1, y1, x2, y2] format.
-    """
-    image = _as_bgr_image(image_or_path)
+    """Run EXIF-normalized, receipt-ROI visual checks on an original image or image path."""
+    image, orientation = _load_image_and_orientation(image_or_path)
     height, width = image.shape[:2]
+    receipt_roi, roi_mask = _detect_receipt_roi(image)
 
-    ela_res = analyze_ela(image)
-    noise_res = analyze_noise_consistency(image)
-    clone_res = analyze_copy_move(image)
+    ela_res = analyze_ela(image, roi_mask=roi_mask)
+    noise_res = analyze_noise_consistency(image, roi_mask=roi_mask)
+    clone_res = analyze_copy_move(image, roi_mask=roi_mask)
 
-    all_regions = _deduplicate_regions(
+    raw_regions = _deduplicate_regions(
         ela_res["regions"] + noise_res["regions"] + clone_res["regions"],
         MAX_SUSPICIOUS_REGIONS,
     )
+    merged_regions = _merge_adjacent_regions(raw_regions)
 
-    # Scores are heuristic indicator strengths, not calibrated probabilities.
     composite_score = round(
         0.25 * ela_res["score"]
         + 0.40 * noise_res["score"]
@@ -487,14 +620,34 @@ def analyze_tampering(image_or_path) -> dict:
         2,
     )
 
-    indicator_types = {region["indicator"] for region in all_regions}
-    independent_families = set()
-    if any(name.startswith("ELA_") for name in indicator_types):
-        independent_families.add("ela")
-    if any(name in {"UNUSUALLY_SMOOTH_BACKGROUND"} for name in indicator_types):
-        independent_families.add("texture")
-    if any(name.startswith("COPY_MOVE_") for name in indicator_types):
-        independent_families.add("copy_move")
+    raw_types = {region["indicator"] for region in merged_regions}
+    raw_families = set()
+    if any(name.startswith("ELA_") for name in raw_types):
+        raw_families.add("ela")
+    if "UNUSUALLY_SMOOTH_BACKGROUND" in raw_types:
+        raw_families.add("texture")
+    if any(name.startswith("COPY_MOVE_") for name in raw_types):
+        raw_families.add("copy_move")
+
+    has_copy_move = bool(clone_res["regions"])
+    has_strong_ela = any(float(r.get("severity", 0.0)) >= 0.65 for r in ela_res["regions"])
+    has_agreement = len(raw_families) >= 2 or (
+        bool(noise_res["regions"]) and float(ela_res.get("score", 0.0)) >= 0.25
+    )
+
+    # Suppress isolated single weak texture tiles (common on natural phone photos)
+    if has_agreement or has_copy_move or has_strong_ela:
+        all_regions = [
+            {
+                **r,
+                "analyzed_width": int(width),
+                "analyzed_height": int(height),
+                "orientation": int(orientation),
+            }
+            for r in merged_regions
+        ]
+    else:
+        all_regions = []
 
     warnings = []
     if ela_res["score"] >= 0.5 and not ela_res["regions"]:
@@ -503,21 +656,26 @@ def analyze_tampering(image_or_path) -> dict:
         )
     if all_regions:
         warnings.append(
-            "Highlighted areas are candidate visual irregularities, not confirmed edits. Printed text, blank paper, scanning and compression can cause false positives."
+            "Highlighted areas are candidate visual irregularities within the receipt bounds, not confirmed edits."
         )
-    if not all_regions and (composite_score >= 0.25 or ela_res["score"] >= 0.5):
-        warnings.append("Elevated heuristic scores were not supported by a localized candidate region; result is inconclusive.")
+    elif merged_regions and not all_regions:
+        warnings.append(
+            "Isolated single-indicator texture variation was below the multi-signal confirmation threshold."
+        )
+    if not all_regions and (composite_score >= 0.45 or ela_res["score"] >= 0.5):
+        warnings.append("Elevated heuristic scores were not supported by corroborated localized regions.")
     if clone_res["score"] == 0.0:
         warnings.append("No reliable copy-move match cluster was established; this does not rule out image manipulation.")
 
-    # Avoid assigning HIGH based on multiple grid cells from one detector.
-    if len(independent_families) >= 2 and composite_score >= 0.55:
+    if (len(raw_families) >= 2 and composite_score >= 0.45) or has_copy_move:
         status = "REVIEW_RECOMMENDED"
-        indicator_level = "HIGH_VISUAL_ANOMALY"
+        indicator_level = (
+            "HIGH_VISUAL_ANOMALY" if composite_score >= 0.55 else "MODERATE_VISUAL_ANOMALY"
+        )
     elif all_regions:
         status = "REVIEW_RECOMMENDED"
         indicator_level = "MODERATE_VISUAL_ANOMALY"
-    elif composite_score >= 0.25 or ela_res["score"] >= 0.5:
+    elif composite_score >= 0.5 or ela_res["score"] >= 0.55:
         status = "INCONCLUSIVE"
         indicator_level = "LOW_CONFIDENCE"
     else:
@@ -544,7 +702,17 @@ def analyze_tampering(image_or_path) -> dict:
         },
         "suspicious_regions": all_regions,
         "warnings": warnings,
-        "image_dimensions": {"width": int(width), "height": int(height)},
+        "image_dimensions": {
+            "width": int(width),
+            "height": int(height),
+            "analyzed_width": int(width),
+            "analyzed_height": int(height),
+            "orientation": int(orientation),
+        },
+        "analyzed_width": int(width),
+        "analyzed_height": int(height),
+        "orientation": int(orientation),
+        "receipt_roi": list(receipt_roi),
         "bbox_format": "xyxy",
         "disclaimer": (
             "Experimental visual forensic indicators only. Scores are heuristic and are not a "

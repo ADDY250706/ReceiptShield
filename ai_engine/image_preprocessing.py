@@ -50,20 +50,30 @@ Return ONLY a valid JSON object matching this exact schema:
   "date": string | null,
   "time": string | null,
   "currency": string | null,
-  "subtotal": number | null,
-  "discount": number | null,
+  "currency_symbol": string | null,
+  "currency_confidence": number | null,
+  "subtotal": number | string | null,
+  "discount": number | string | null,
   "tax_rate": string | null,
-  "tax": number | null,
-  "additional_charges": number | null,
-  "tip": number | null,
-  "total": number | null,
+  "tax": number | string | null,
+  "tax_breakdown": [
+    {
+      "name": string,
+      "rate": string | null,
+      "amount": number | string | null
+    }
+  ],
+  "additional_charges": number | string | null,
+  "round_off": number | string | null,
+  "tip": number | string | null,
+  "total": number | string | null,
   "payment_method": string | null,
   "items": [
     {
       "name": string,
       "quantity": number | null,
-      "unit_price": number | null,
-      "amount": number | null
+      "unit_price": number | string | null,
+      "amount": number | string | null
     }
   ],
   "raw_text": string,
@@ -81,20 +91,25 @@ Return ONLY a valid JSON object matching this exact schema:
 Rules:
 - Read carefully from the receipt image.
 - Use null if a field is genuinely missing or unreadable.
-- Financial field separation (IMPORTANT):
-  * "subtotal": The sum of line items BEFORE discounts, taxes, and extra fees.
-  * "discount": Total monetary discount subtracted from the subtotal (always as a positive number, e.g., if receipt says "Discount 50%: -475.00", return 475.0). Do NOT include discounts inside subtotal or tax.
-  * "tax": Total government taxes ONLY (e.g., GST, CGST + SGST, IGST, Service Tax, VAT, Sales Tax). Do NOT merge service charges, delivery fees, or packaging charges into "tax".
-  * "additional_charges": Sum of non-tax surcharges such as Service Charge, Delivery Fee, Packaging Charge, Platform Fee, or Convenience Fee. If none exist, return null.
-  * "tip": Voluntary gratuity/tip if listed separately.
-  * "total": The final payable amount at the bottom, regardless of label (e.g., "Total", "Grand Total", "Gross Amount", "Net Amount", "Amount Due", "Balance Due", "Total Paid"). Never leave "total" null if a final amount is printed on the receipt.
-
-- Currency inference (return ISO 4217 3-letter code like "USD", "INR", "GBP", "EUR", "CAD", "AUD"):
-  * Use currency symbols AND contextual cues together: phone country codes (e.g., +1 -> USD/CAD, +91 -> INR, +44 -> GBP), merchant address/city/state/postal code (e.g., US state/ZIP -> USD, Indian city/PIN/GSTIN -> INR), and tax labels (e.g., "Sales Tax" or "TAX 4%" with $ / +1 -> USD; "GST", "CGST", "SGST", "IGST", "Service Tax" -> INR; "VAT" -> GBP/EUR).
-  * When symbol + country/phone/address/tax cues clearly agree (such as "$" with "+1 (609)" or a US address), set "currency" to "USD" with high confidence (>= 0.90).
-  * Only lower "currency" confidence (< 0.75) or return null when "$" or amounts appear with NO country, phone, address, or regional tax cues to distinguish USD vs CAD/AUD/SGD.
-- Use numeric values (floats) for amounts, prices, and quantities, NOT strings.
-- Date format: YYYY-MM-DD if clear, otherwise keep the exact date string from the receipt.
+- Currency detection and contextual inference rules:
+  - Set "currency" to the 3-letter ISO 4217 code (e.g. "INR", "USD", "EUR", "GBP", "AED", "JPY", "CNY", "CAD", "AUD", "SGD") ONLY when clear from unambiguous printed symbols/codes/words (e.g. ₹ / Rs. / Rs / INR -> "INR"; € / EUR -> "EUR"; £ / GBP -> "GBP"; AED / DHS -> "AED"; US$ / USD -> "USD"; CA$ / CAD -> "CAD"; A$ / AUD -> "AUD"; S$ / SGD -> "SGD") OR when a printed symbol agrees with clear country/address/tax cues:
+    * US ("$" + US state & ZIP, "USA"/"United States", or "Sales Tax") -> "USD" with high "currency_confidence" (>= 0.90).
+    * Canada ("$" + "Canada", Canadian province/postal code, "HST", "PST", "QST", or "GST/HST") -> "CAD" with high "currency_confidence" (>= 0.90).
+    * Australia ("$" + "Australia"/"ABN") -> "AUD"; Singapore ("$" + "Singapore"/"UEN") -> "SGD".
+    * India (₹/Rs., "GSTIN", "CGST", "SGST", "IGST", Indian PIN code, or "+91") -> "INR".
+    * UK (£, "+44", UK postcode) -> "GBP"; Eurozone (€, EUR) -> "EUR".
+  - Phone "+1" alone is shared by both the US and Canada: NEVER infer "USD" from "$" + "+1" without a US state/ZIP, "USA", or "Sales Tax" (nor "CAD" without Canadian cues).
+  - Set "currency_symbol" to the exact printed symbol/token as shown on the receipt (e.g. "₹", "Rs.", "Rs", "$", "US$", "CA$", "€", "£", "¥", "AED"), or null if none is printed.
+  - NEVER silently default to "USD". If only an ambiguous "$" or "¥" appears without clear disambiguating country/address/tax cues, set "currency" to null, keep "currency_symbol" as "$" or "¥", and set "currency_confidence" low (e.g. 0.3).
+  - If no currency symbol, code, or clear country context exists, set both "currency" and "currency_symbol" to null and "currency_confidence" to 0.0.
+- For amounts, extract clean numeric values preserving exact decimals shown (for European numbers like 1.234,56 convert to 1234.56 or keep the exact printed numeric string; handle Indian grouping like 1,23,456.00 accurately). For zero-decimal currencies like JPY or KRW do not invent decimals.
+- Discounts, taxes, and adjustments:
+  - Always extract any printed discount (e.g. "Discount 50% 475.00" or "-475.00") into "discount" as a positive number (e.g. 475.00).
+  - Always list EVERY separate printed tax and charge line (e.g. VAT, Service Tax, GST, CGST, SGST, IGST, Service Charge, Round-Off) in "tax_breakdown" with its "name", "rate" (if shown), and exact printed "amount", and set "tax" to the exact sum of the printed tax amounts. Never omit a second tax line (for example, extract both VAT@12.5% and SERVICE TAX@6%). Do NOT invent or recompute tax percentages yourself.
+  - Extract service charges or packaging fees into "additional_charges", and any printed rounding adjustment into "round_off" (keeping its sign, e.g. 0.13 or -0.13).
+- Date format and occlusion:
+  - Date format: YYYY-MM-DD if the full day, month, and year are clearly visible.
+  - If part of the date is covered, cropped, blurred, or unreadable (for example only "02/17" is visible because a thumb or glare covers the day/year), extract ONLY the visible fragment (do NOT guess the missing day, month, or year) and set "confidence.date" low (<= 0.4).
 - Confidence values must be between 0.0 and 1.0.
 - Do NOT wrap the response in markdown fences or add extra commentary.
 """
