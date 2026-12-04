@@ -12,24 +12,29 @@ import {
 } from 'recharts';
 import { useTheme } from '../context/ThemeContext';
 import { formatReceiptDate, getFieldInfo } from '../utils/formatters';
+import { getStatusLabel } from '../utils/statusMappings';
 
 export default function DashboardCharts({ stats, receipts = [] }) {
   const { isDark } = useTheme();
 
+  const passedLabel = getStatusLabel('LOW_RISK');
+  const reviewLabel = getStatusLabel('REVIEW_REQUIRED');
+  const highLabel = getStatusLabel('HIGH_RISK');
+
   // Status colors stay independent of brand gradient (#2E9E5B, #E0A100, #D64545)
   const riskData = [
     {
-      name: 'Low risk',
+      name: passedLabel,
       count: Number(stats?.low_risk ?? 0),
       color: '#2E9E5B',
     },
     {
-      name: 'Needs review',
+      name: reviewLabel,
       count: Number(stats?.needs_review ?? 0),
       color: '#E0A100',
     },
     {
-      name: 'High risk',
+      name: highLabel,
       count: Number(stats?.high_risk ?? 0),
       color: '#D64545',
     },
@@ -69,7 +74,7 @@ export default function DashboardCharts({ stats, receipts = [] }) {
           Receipts by risk level
         </h2>
         <p className="mt-1 text-[13px] text-muted">
-          Low risk: {riskData[0].count}, Needs review: {riskData[1].count}, High risk:{' '}
+          {passedLabel}: {riskData[0].count}, {reviewLabel}: {riskData[1].count}, {highLabel}:{' '}
           {riskData[2].count}
         </p>
 

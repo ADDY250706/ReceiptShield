@@ -1,19 +1,45 @@
 import { useCallback, useEffect, useState } from 'react';
 import { Link, useParams } from 'react-router-dom';
-import { Check, Copy, Download } from 'lucide-react';
+import {
+  Check,
+  CheckCircle2,
+  ClipboardCheck,
+  Copy,
+  Download,
+  HelpCircle,
+  Loader2,
+  RotateCcw,
+} from 'lucide-react';
 import AppShell from '../components/AppShell';
 import StatusPill from '../components/StatusPill';
 import RiskScoreRing from '../components/RiskScoreRing';
 import ReceiptPreview from '../components/ReceiptPreview';
 import ErrorBanner from '../components/ErrorBanner';
-import { downloadAuditReport, getReceipt } from '../services/api';
-import { formatCurrency, formatReceiptDate, getFieldInfo } from '../utils/formatters';
+import ReviewModal from '../components/ReviewModal';
+import {
+  confirmReceiptCurrency,
+  downloadAuditReport,
+  getReceipt,
+  reviewReceipt,
+} from '../services/api';
+import {
+  formatMoney,
+  formatReceiptDate,
+  getFieldInfo,
+  guessLikelyCurrency,
+  normalizeCurrencyCode,
+} from '../utils/formatters';
 import {
   DOT_COLORS,
   getCheckStatusBadge,
+  getFlagReasonDisplay,
+  getLowConfidenceFields,
   getOverallDuplicateStatus,
+  getReviewStatusBadge,
   getRiskLevelBadge,
+  normalizeIntegritySignals,
 } from '../utils/statusMappings';
+import { useAuth } from '../context/AuthContext';
 import { useToast } from '../context/ToastContext';
 
 function DetailValue({ field, formatter }) {
@@ -59,6 +85,7 @@ function DuplicateRow({ label, entry }) {
 
 export default function ResultPage() {
   const { id } = useParams();
+  const { user } = useAuth();
   const { showToast } = useToast();
   const [data, setData] = useState(null);
   const [loading, setLoading] = useState(true);
@@ -66,14 +93,25 @@ export default function ResultPage() {
   const [reportError, setReportError] = useState(false);
   const [downloading, setDownloading] = useState(false);
   const [copiedId, setCopiedId] = useState(false);
+  const [changingCurrency, setChangingCurrency] = useState(false);
+  const [selectedCurrencyInput, setSelectedCurrencyInput] = useState('');
+  const [confirmingCurrency, setConfirmingCurrency] = useState(false);
+  const [currencyServerNotice, setCurrencyServerNotice] = useState('');
+  const [reviewModalOpen, setReviewModalOpen] = useState(false);
+  const [submittingReview, setSubmittingReview] = useState(false);
+  const [activeTooltipIdx, setActiveTooltipIdx] = useState(null);
 
   const loadReceipt = useCallback(async () => {
     setLoading(true);
     setLoadError(null);
     setReportError(false);
+    setChangingCurrency(false);
+    setCurrencyServerNotice('');
     try {
       const res = await getReceipt(id);
       setData(res);
+      const sym = res?.receipt?.currency_symbol ?? res?.currency_symbol ?? null;
+      setSelectedCurrencyInput(guessLikelyCurrency(sym));
     } catch (err) {
       console.error('Failed to load receipt detail:', err);
       setLoadError({
@@ -117,6 +155,96 @@ export default function ResultPage() {
       showToast('Could not generate the audit report right now.', 'error');
     } finally {
       setDownloading(false);
+    }
+  }
+
+  async function handleReviewDecision(decision, note = '') {
+    if (!data || submittingReview) return;
+    const prevSnapshot = data;
+    const isUndo = decision === 'pending' || decision === null;
+    const optimisticPatch = isUndo
+      ? { review_status: null, reviewed_by: null, reviewed_at: null, review_note: null }
+      : {
+          review_status: decision,
+          reviewed_by: user?.email || user?.displayName || user?.uid || 'you',
+          reviewed_at: new Date().toISOString(),
+          review_note: note?.trim() || null,
+        };
+
+    setSubmittingReview(true);
+    setData((curr) => (curr ? { ...curr, ...optimisticPatch } : curr));
+
+    try {
+      const updated = await reviewReceipt(data.receipt_id, decision, note);
+      setData((curr) =>
+        curr
+          ? {
+              ...curr,
+              review_status: updated.review_status ?? null,
+              reviewed_by: updated.reviewed_by ?? null,
+              reviewed_at: updated.reviewed_at ?? null,
+              review_note: updated.review_note ?? null,
+            }
+          : curr
+      );
+      setReviewModalOpen(false);
+      showToast(
+        isUndo
+          ? 'Review cleared; receipt reopened.'
+          : decision === 'approved'
+          ? 'Receipt marked as approved.'
+          : 'Receipt marked as rejected.'
+      );
+    } catch (err) {
+      console.error('Failed to save receipt review:', err);
+      setData(prevSnapshot);
+      showToast(err?.message || 'Could not update review status. Please try again.', 'error');
+    } finally {
+      setSubmittingReview(false);
+    }
+  }
+
+  async function handleConfirmCurrency(targetCode) {
+    if (!data || !targetCode || confirmingCurrency) return;
+    setConfirmingCurrency(true);
+    setCurrencyServerNotice('');
+    try {
+      await confirmReceiptCurrency(data.receipt_id, targetCode);
+      const refreshed = await getReceipt(data.receipt_id);
+      setData(refreshed);
+      setChangingCurrency(false);
+      if (refreshed?.receipt?.currency_needs_review || !refreshed?.receipt?.currency) {
+        setCurrencyServerNotice(
+          'Currency saved, but the server still returned currency review flags.'
+        );
+      } else {
+        showToast(`Currency confirmed as ${targetCode}.`);
+      }
+    } catch (err) {
+      console.error(
+        `Failed to confirm currency (status ${err?.status ?? 'unknown'} at ${
+          err?.url || `/api/receipts/${encodeURIComponent(data.receipt_id)}/currency`
+        }):`,
+        err
+      );
+      try {
+        const refreshed = await getReceipt(data.receipt_id);
+        setData(refreshed);
+      } catch {
+        // Keep current backend snapshot if refetch also fails
+      }
+      const isMissingEndpoint = err?.status === 404 || err?.status === 405;
+      const msg = isMissingEndpoint
+        ? 'Currency confirmation endpoint is not available on the server yet.'
+        : err?.message || 'Could not confirm currency right now. Please try again.';
+      if (isMissingEndpoint) {
+        setCurrencyServerNotice('');
+      } else {
+        setCurrencyServerNotice(msg);
+      }
+      showToast(msg, 'error');
+    } finally {
+      setConfirmingCurrency(false);
     }
   }
 
@@ -168,12 +296,33 @@ export default function ResultPage() {
   const merchantInfo = getFieldInfo(receipt.merchant);
   const dateInfo = getFieldInfo(receipt.date);
   const totalInfo = getFieldInfo(receipt.total);
+  const detectedCurrency = normalizeCurrencyCode(
+    getFieldInfo(receipt.currency).value ?? data.currency ?? null
+  );
+  const activeCurrency = detectedCurrency;
+  const currencySymbol = receipt.currency_symbol ?? data.currency_symbol ?? null;
+  const likelyCurrency = guessLikelyCurrency(currencySymbol);
+  const currencyNeedsReview = Boolean(
+    receipt.currency_needs_review ?? data.currency_needs_review ?? !detectedCurrency
+  );
+  const formatReceiptAmount = (val) =>
+    formatMoney(val, activeCurrency, { printedSymbol: currencySymbol });
   const items = Array.isArray(receipt.items) ? receipt.items : [];
   const verification = data.verification || {};
   const duplicate = verification.duplicate || {};
   const tampering = data.tampering_analysis || {};
   const risk = data.risk || {};
   const riskBadge = getRiskLevelBadge(risk.level);
+  const reviewBadge = getReviewStatusBadge(data.review_status);
+  const isReviewed = Boolean(reviewBadge);
+  const reviewerName =
+    data.reviewed_by &&
+    user &&
+    (data.reviewed_by === user.email ||
+      data.reviewed_by === user.displayName ||
+      data.reviewed_by === user.uid)
+      ? 'you'
+      : data.reviewed_by;
 
   const dupStatus = getOverallDuplicateStatus(duplicate);
   const duplicateExplanation =
@@ -200,15 +349,40 @@ export default function ResultPage() {
       ? 'One or more regions were flagged for closer review.'
       : 'Image integrity check was not available.';
 
+  const arithmeticExpected = verification.arithmetic?.expected_total;
+  const arithmeticActual = verification.arithmetic?.actual_total;
+  const arithmeticBaseMsg =
+    verification.arithmetic?.message ||
+    (verification.arithmetic?.status === 'PASS'
+      ? 'Line items and tax match printed total.'
+      : 'Arithmetic check was not completed.');
+  const arithmeticExplanation =
+    arithmeticExpected !== null &&
+    arithmeticExpected !== undefined &&
+    arithmeticActual !== null &&
+    arithmeticActual !== undefined
+      ? `${arithmeticBaseMsg} Expected ${formatMoney(
+          arithmeticExpected,
+          verification.arithmetic?.currency ?? activeCurrency,
+          {
+            includeCode: Boolean(verification.arithmetic?.currency ?? activeCurrency),
+            printedSymbol: currencySymbol,
+          }
+        )}, printed ${formatMoney(
+          arithmeticActual,
+          verification.arithmetic?.currency ?? activeCurrency,
+          {
+            includeCode: Boolean(verification.arithmetic?.currency ?? activeCurrency),
+            printedSymbol: currencySymbol,
+          }
+        )}.`
+      : arithmeticBaseMsg;
+
   const checks = [
     {
       label: 'Totals add up',
       badge: getCheckStatusBadge(verification.arithmetic?.status),
-      explanation:
-        verification.arithmetic?.message ||
-        (verification.arithmetic?.status === 'PASS'
-          ? 'Line items and tax match printed total.'
-          : 'Arithmetic check was not completed.'),
+      explanation: arithmeticExplanation,
     },
     {
       label: 'Duplicate check',
@@ -228,7 +402,17 @@ export default function ResultPage() {
   ];
 
   const tamperingBadge = getCheckStatusBadge(tampering.status);
-  const indicators = Array.isArray(tampering.indicators) ? tampering.indicators : [];
+  const integritySignals = normalizeIntegritySignals(tampering);
+  const lowConfidenceFields = getLowConfidenceFields(receipt);
+  const checklistAllPassed =
+    checks.every((c) => c.badge.tone === 'green') &&
+    duplicate.exact_file?.status !== 'MATCH' &&
+    duplicate.transaction?.status !== 'MATCH';
+  const flagSignals = Array.isArray(risk.reasons)
+    ? risk.reasons.map((r) =>
+        getFlagReasonDisplay(r, { tamperingStatus: tampering.status, breakdown: risk.breakdown })
+      )
+    : [];
 
   const titleText =
     merchantInfo.status === 'MISSING' || !merchantInfo.value
@@ -259,15 +443,42 @@ export default function ResultPage() {
   );
 
   const headerActions = (
-    <button
-      type="button"
-      disabled={downloading}
-      onClick={handleDownloadReport}
-      className="rs-btn-secondary shrink-0"
-    >
-      <Download className="h-4 w-4" aria-hidden="true" />
-      {downloading ? 'Preparing report...' : 'Download report'}
-    </button>
+    <div className="flex items-center gap-2.5 flex-wrap">
+      {isReviewed ? (
+        <button
+          type="button"
+          disabled={submittingReview}
+          onClick={() => handleReviewDecision('pending')}
+          className="rs-btn-secondary shrink-0"
+        >
+          {submittingReview ? (
+            <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
+          ) : (
+            <RotateCcw className="h-4 w-4" aria-hidden="true" />
+          )}
+          Undo review
+        </button>
+      ) : (
+        <button
+          type="button"
+          disabled={submittingReview}
+          onClick={() => setReviewModalOpen(true)}
+          className="rs-btn-primary shrink-0"
+        >
+          <ClipboardCheck className="h-4 w-4" aria-hidden="true" />
+          Mark as reviewed
+        </button>
+      )}
+      <button
+        type="button"
+        disabled={downloading}
+        onClick={handleDownloadReport}
+        className="rs-btn-secondary shrink-0"
+      >
+        <Download className="h-4 w-4" aria-hidden="true" />
+        {downloading ? 'Preparing report...' : 'Download report'}
+      </button>
+    </div>
   );
 
   return (
@@ -322,22 +533,30 @@ export default function ResultPage() {
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-line text-[14px]">
-                      {items.map((item, idx) => (
-                        <tr key={`${item.name}-${idx}`}>
-                          <td className="py-3 pr-4 font-medium text-ink">
-                            {item.name || 'Not found'}
-                          </td>
-                          <td className="py-3 px-3 text-right text-muted">
-                            {item.quantity ?? '—'}
-                          </td>
-                          <td className="py-3 px-3 text-right text-muted">
-                            {formatCurrency(item.unit_price) ?? '—'}
-                          </td>
-                          <td className="py-3 pl-3 text-right font-semibold text-ink">
-                            {formatCurrency(item.line_total) ?? '—'}
-                          </td>
-                        </tr>
-                      ))}
+                      {items.map((item, idx) => {
+                        const itemCurrency =
+                          normalizeCurrencyCode(item.currency) || activeCurrency;
+                        return (
+                          <tr key={`${item.name}-${idx}`}>
+                            <td className="py-3 pr-4 font-medium text-ink">
+                              {item.name || 'Not found'}
+                            </td>
+                            <td className="py-3 px-3 text-right text-muted">
+                              {item.quantity ?? '—'}
+                            </td>
+                            <td className="py-3 px-3 text-right text-muted">
+                              {formatMoney(item.unit_price, itemCurrency, {
+                                printedSymbol: currencySymbol,
+                              }) ?? '—'}
+                            </td>
+                            <td className="py-3 pl-3 text-right font-semibold text-ink">
+                              {formatMoney(item.line_total, itemCurrency, {
+                                printedSymbol: currencySymbol,
+                              }) ?? '—'}
+                            </td>
+                          </tr>
+                        );
+                      })}
                     </tbody>
                   </table>
                 </div>
@@ -350,38 +569,221 @@ export default function ResultPage() {
             <div>
               <section className="rs-card p-6 sm:p-7" aria-label="Risk summary">
                 <div className="flex items-start justify-between gap-4 flex-wrap pb-4 border-b border-line">
-                  <div>
+                  <div className="min-w-0">
                     <p className="text-[12px] font-mono uppercase tracking-wider text-muted">
                       Extracted total
                     </p>
                     <p className="mt-1 text-[24px] font-extrabold tracking-[-0.02em] text-ink">
                       {totalInfo.value !== null && totalInfo.value !== undefined
-                        ? formatCurrency(totalInfo.value)
+                        ? formatMoney(totalInfo.value, activeCurrency, {
+                            includeCode: Boolean(activeCurrency),
+                            printedSymbol: currencySymbol,
+                            showUnknownNote: !activeCurrency && !currencySymbol,
+                          })
                         : 'Not found'}
                     </p>
+                    {currencyNeedsReview && (
+                      <div className="mt-2.5 space-y-2.5">
+                        <div className="flex items-center gap-2 flex-wrap">
+                          <StatusPill label="Currency unconfirmed" tone="amber" showIcon />
+                        </div>
+
+                        {!changingCurrency ? (
+                          <div className="flex items-center gap-2 flex-wrap text-[13px]">
+                            <span className="text-ink font-medium">
+                              {currencySymbol
+                                ? `Detected symbol ${currencySymbol}. Is this ${likelyCurrency}?`
+                                : `No currency symbol detected. Is this ${likelyCurrency}?`}
+                            </span>
+                            <button
+                              type="button"
+                              disabled={confirmingCurrency}
+                              onClick={() => handleConfirmCurrency(likelyCurrency)}
+                              className="rs-btn-primary !py-1 !px-3 !text-[12px] !rounded-[10px]"
+                            >
+                              {confirmingCurrency && (
+                                <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+                              )}
+                              Yes, {likelyCurrency}
+                            </button>
+                            <button
+                              type="button"
+                              disabled={confirmingCurrency}
+                              onClick={() => {
+                                setSelectedCurrencyInput(likelyCurrency);
+                                setChangingCurrency(true);
+                              }}
+                              className="text-[12px] font-semibold text-primary dark:text-active-nav-text hover:underline px-1"
+                            >
+                              Change
+                            </button>
+                          </div>
+                        ) : (
+                          <div className="flex items-center gap-2 flex-wrap">
+                            <label htmlFor="confirm-currency-select" className="sr-only">
+                              Choose currency code
+                            </label>
+                            <select
+                              id="confirm-currency-select"
+                              value={selectedCurrencyInput}
+                              disabled={confirmingCurrency}
+                              onChange={(e) => setSelectedCurrencyInput(e.target.value)}
+                              className="rs-input !w-auto !py-1 !px-2.5 !text-[12px] !rounded-[10px]"
+                            >
+                              <option value="INR">INR (₹)</option>
+                              <option value="USD">USD ($)</option>
+                              <option value="EUR">EUR (€)</option>
+                              <option value="GBP">GBP (£)</option>
+                              <option value="AED">AED</option>
+                              <option value="CAD">CAD (CA$)</option>
+                              <option value="AUD">AUD (A$)</option>
+                              <option value="SGD">SGD (S$)</option>
+                              <option value="JPY">JPY (¥)</option>
+                              <option value="CNY">CNY (¥)</option>
+                            </select>
+                            <button
+                              type="button"
+                              disabled={confirmingCurrency || !selectedCurrencyInput}
+                              onClick={() => handleConfirmCurrency(selectedCurrencyInput)}
+                              className="rs-btn-primary !py-1 !px-3 !text-[12px] !rounded-[10px]"
+                            >
+                              {confirmingCurrency && (
+                                <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+                              )}
+                              Confirm
+                            </button>
+                            <button
+                              type="button"
+                              disabled={confirmingCurrency}
+                              onClick={() => setChangingCurrency(false)}
+                              className="text-[12px] font-medium text-muted hover:text-ink px-1"
+                            >
+                              Cancel
+                            </button>
+                          </div>
+                        )}
+
+                        {currencyServerNotice && (
+                          <p className="text-[12px] text-[var(--warning-text)] bg-[var(--warning-bg)]/60 rounded-[10px] px-2.5 py-1.5">
+                            {currencyServerNotice}
+                          </p>
+                        )}
+                      </div>
+                    )}
                   </div>
-                  <div className="flex items-center gap-3">
+                  <div className="flex items-center gap-2.5 flex-wrap">
                     <RiskScoreRing score={risk.score} level={risk.level} />
                     <StatusPill label={riskBadge.label} tone={riskBadge.tone} showDot />
+                    {reviewBadge && (
+                      <StatusPill label={reviewBadge.label} tone={reviewBadge.tone} showIcon />
+                    )}
                   </div>
                 </div>
 
-                {Array.isArray(risk.reasons) && risk.reasons.length > 0 && (
-                  <ul className="mt-4 space-y-1.5 text-[14px] leading-[21px] text-ink">
-                    {risk.reasons.map((reason, idx) => (
-                      <li key={idx}>{reason}</li>
-                    ))}
-                  </ul>
+                {isReviewed && (
+                  <div className="mt-4 rounded-[12px] border border-line bg-soft/60 px-3.5 py-2.5 text-[13px] text-ink">
+                    <span className="font-semibold">
+                      Reviewed by {reviewerName || 'reviewer'}
+                      {data.reviewed_at ? ` on ${formatReceiptDate(data.reviewed_at)}` : ''}
+                    </span>
+                    {data.review_note && (
+                      <p className="mt-0.5 text-muted">{data.review_note}</p>
+                    )}
+                  </div>
                 )}
 
+                {/* Why flagged breakdown */}
+                <div className="mt-4 space-y-3">
+                  <div className="flex items-center justify-between gap-2 flex-wrap">
+                    <p className="text-[12px] font-semibold uppercase tracking-wide text-muted">
+                      Why flagged
+                    </p>
+                    {checklistAllPassed ? (
+                      <span className="inline-flex items-center gap-1 rounded-full bg-[var(--success-bg)] text-[var(--success-text)] px-2.5 py-0.5 text-[11px] font-semibold">
+                        <CheckCircle2 className="h-3 w-3" aria-hidden="true" />
+                        Checklist: all passed
+                      </span>
+                    ) : (
+                      <span className="text-[12px] font-medium text-muted">
+                        See checklist items below
+                      </span>
+                    )}
+                  </div>
+
+                  {flagSignals.length > 0 && (
+                    <div className="space-y-1.5">
+                      <p className="text-[12px] font-medium text-muted">Flag signals</p>
+                      <ul className="space-y-2 text-[14px] leading-[21px] text-ink">
+                        {flagSignals.map((sig, idx) => (
+                          <li key={idx} className="space-y-1">
+                            <div className="flex items-start gap-2">
+                              <span
+                                className="mt-2 h-1.5 w-1.5 rounded-full bg-[var(--dot-amber)] shrink-0"
+                                aria-hidden="true"
+                              />
+                              <span className="flex-1 min-w-0">
+                                {sig.text}
+                                {sig.points !== null && (
+                                  <span className="ml-2 inline-flex rounded-full bg-soft px-2 py-0.5 text-[11px] font-semibold text-muted">
+                                    +{sig.points}
+                                  </span>
+                                )}
+                              </span>
+                              <button
+                                type="button"
+                                title={sig.tooltip}
+                                aria-label={sig.tooltip}
+                                aria-expanded={activeTooltipIdx === idx}
+                                onClick={() =>
+                                  setActiveTooltipIdx((prev) => (prev === idx ? null : idx))
+                                }
+                                className="mt-0.5 text-muted hover:text-ink rounded focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary shrink-0"
+                              >
+                                <HelpCircle className="h-4 w-4" aria-hidden="true" />
+                              </button>
+                            </div>
+                            {activeTooltipIdx === idx && (
+                              <p className="ml-3.5 text-[12px] text-muted bg-soft rounded-[10px] px-3 py-1.5">
+                                {sig.tooltip}
+                              </p>
+                            )}
+                          </li>
+                        ))}
+                      </ul>
+                    </div>
+                  )}
+
+                  {lowConfidenceFields.length > 0 && (
+                    <div className="pt-1 flex items-center gap-2 flex-wrap text-[12px]">
+                      <span className="text-muted font-medium">Low OCR confidence fields:</span>
+                      {lowConfidenceFields.map((f) => (
+                        <span
+                          key={f.field}
+                          className="rounded-full bg-[var(--warning-bg)] text-[var(--warning-text)] px-2.5 py-0.5 font-semibold"
+                        >
+                          {f.label}
+                          {f.score !== null ? ` (${Math.round(f.score * 100)}%)` : ''}
+                        </span>
+                      ))}
+                    </div>
+                  )}
+                </div>
+
                 {data.recommendation && (
-                  <p className="mt-2.5 text-[14px] leading-[20px] text-muted">
+                  <p className="mt-3 text-[14px] leading-[20px] text-muted">
                     {data.recommendation}
                   </p>
                 )}
               </section>
               <p className="mt-2 px-1 text-[13px] text-muted">
                 Automated review. A person should confirm flagged receipts before any payout.
+                {isReviewed && (
+                  <span className="font-medium text-ink">
+                    {' '}
+                    · Reviewed by {reviewerName || 'reviewer'}
+                    {data.reviewed_at ? ` on ${formatReceiptDate(data.reviewed_at)}` : ''}.
+                  </span>
+                )}
               </p>
             </div>
 
@@ -436,27 +838,31 @@ export default function ResultPage() {
                 <StatusPill label={tamperingBadge.label} tone={tamperingBadge.tone} showDot />
               </div>
 
-              {indicators.length > 0 ? (
+              {integritySignals.length > 0 ? (
                 <ul className="mt-4 space-y-2.5">
-                  {indicators.map((indicator, idx) => (
+                  {integritySignals.map((sig) => (
                     <li
-                      key={idx}
-                      className="rounded-[12px] border border-line bg-soft px-3.5 py-2.5 flex items-center justify-between gap-3 flex-wrap"
+                      key={sig.key}
+                      className="rounded-[12px] border border-line bg-soft px-3.5 py-3 space-y-1"
                     >
-                      <span className="text-[14px] text-ink">{indicator.description}</span>
-                      {indicator.confidence !== null && indicator.confidence !== undefined && (
-                        <span className="text-[12px] font-semibold text-muted whitespace-nowrap">
-                          Score: {indicator.confidence}
-                        </span>
-                      )}
+                      <div className="flex items-center justify-between gap-2 flex-wrap">
+                        <span className="text-[14px] font-semibold text-ink">{sig.label}</span>
+                        <div className="flex items-center gap-2">
+                          {sig.score !== null && (
+                            <span className="text-[12px] font-mono text-muted">
+                              Score: {sig.score}
+                            </span>
+                          )}
+                          <StatusPill label={sig.statusLabel} tone={sig.statusTone} showIcon />
+                        </div>
+                      </div>
+                      <p className="text-[13px] text-muted">{sig.detail}</p>
                     </li>
                   ))}
                 </ul>
               ) : (
                 <p className="mt-3 text-[14px] text-muted">
-                  {tampering.status === 'CLEAR'
-                    ? 'No visual anomalies flagged.'
-                    : 'Image integrity check was not available for this receipt.'}
+                  Detailed integrity signals are not available for this receipt.
                 </p>
               )}
             </section>
@@ -486,21 +892,81 @@ export default function ResultPage() {
                   </dd>
                 </div>
                 <div className="py-3 flex items-center justify-between gap-4">
-                  <dt className="text-[14px] text-muted">Subtotal</dt>
-                  <dd className="text-right">
-                    <DetailValue field={receipt.subtotal} formatter={formatCurrency} />
+                  <dt className="text-[14px] text-muted">Currency</dt>
+                  <dd className="text-right flex items-center gap-2 justify-end flex-wrap">
+                    {activeCurrency ? (
+                      <span className="text-[14px] font-semibold text-ink">
+                        {activeCurrency}
+                        {currencySymbol && currencySymbol !== activeCurrency
+                          ? ` (${currencySymbol})`
+                          : ''}
+                      </span>
+                    ) : (
+                      <StatusPill
+                        label={currencySymbol ? `Currency unconfirmed (${currencySymbol})` : 'Currency unconfirmed'}
+                        tone="amber"
+                        showIcon
+                      />
+                    )}
                   </dd>
                 </div>
+                <div className="py-3 flex items-center justify-between gap-4">
+                  <dt className="text-[14px] text-muted">Subtotal</dt>
+                  <dd className="text-right">
+                    <DetailValue field={receipt.subtotal} formatter={formatReceiptAmount} />
+                  </dd>
+                </div>
+                {receipt.discount !== null && receipt.discount !== undefined && (
+                  <div className="py-3 flex items-center justify-between gap-4">
+                    <dt className="text-[14px] text-muted">Discount</dt>
+                    <dd className="text-right">
+                      <span className="text-[14px] font-semibold text-ink">
+                        -{formatReceiptAmount(Math.abs(Number(receipt.discount)))}
+                      </span>
+                    </dd>
+                  </div>
+                )}
                 <div className="py-3 flex items-center justify-between gap-4">
                   <dt className="text-[14px] text-muted">Tax</dt>
                   <dd className="text-right">
-                    <DetailValue field={receipt.tax} formatter={formatCurrency} />
+                    <DetailValue field={receipt.tax} formatter={formatReceiptAmount} />
+                    {Array.isArray(receipt.tax_breakdown) && receipt.tax_breakdown.length > 0 && (
+                      <div className="mt-1 space-y-0.5 text-[12px] text-muted">
+                        {receipt.tax_breakdown.map((tb, idx) => (
+                          <div key={`${tb.label}-${idx}`}>
+                            {tb.label}
+                            {tb.rate ? ` (${tb.rate})` : ''}:{' '}
+                            {tb.amount != null ? formatReceiptAmount(tb.amount) : '—'}
+                          </div>
+                        ))}
+                      </div>
+                    )}
                   </dd>
                 </div>
+                {receipt.round_off !== null && receipt.round_off !== undefined && receipt.round_off !== 0 && (
+                  <div className="py-3 flex items-center justify-between gap-4">
+                    <dt className="text-[14px] text-muted">Round-off</dt>
+                    <dd className="text-right">
+                      <span className="text-[14px] font-semibold text-ink">
+                        {Number(receipt.round_off) > 0 ? '+' : ''}
+                        {formatReceiptAmount(receipt.round_off)}
+                      </span>
+                    </dd>
+                  </div>
+                )}
                 <div className="py-3 flex items-center justify-between gap-4">
                   <dt className="text-[14px] text-muted">Total</dt>
                   <dd className="text-right">
-                    <DetailValue field={receipt.total} formatter={formatCurrency} />
+                    <DetailValue
+                      field={receipt.total}
+                      formatter={(v) =>
+                        formatMoney(v, activeCurrency, {
+                          includeCode: Boolean(activeCurrency),
+                          printedSymbol: currencySymbol,
+                          showUnknownNote: !activeCurrency && !currencySymbol,
+                        })
+                      }
+                    />
                   </dd>
                 </div>
               </dl>
@@ -508,6 +974,14 @@ export default function ResultPage() {
           </div>
         </div>
       </div>
+
+      <ReviewModal
+        open={reviewModalOpen}
+        merchantLabel={titleText}
+        submitting={submittingReview}
+        onClose={() => setReviewModalOpen(false)}
+        onSubmit={handleReviewDecision}
+      />
     </AppShell>
   );
 }

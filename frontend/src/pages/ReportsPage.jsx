@@ -13,8 +13,13 @@ import StatusPill from '../components/StatusPill';
 import ErrorBanner from '../components/ErrorBanner';
 import DashboardCharts from '../components/DashboardCharts';
 import { downloadAuditReport, getDashboardStats, getReceipts } from '../services/api';
-import { formatCurrency, formatReceiptDate, getFieldInfo } from '../utils/formatters';
-import { getRiskLevelBadge } from '../utils/statusMappings';
+import {
+  formatMoney,
+  formatReceiptDate,
+  getFieldInfo,
+  groupTotalsByCurrency,
+} from '../utils/formatters';
+import { getRiskLevelBadge, getStatusLabel } from '../utils/statusMappings';
 import { useToast } from '../context/ToastContext';
 
 export default function ReportsPage() {
@@ -98,24 +103,26 @@ export default function ReportsPage() {
       tileClass: 'bg-active-nav-bg text-active-nav-text',
     },
     {
-      label: 'Low-risk receipts',
+      label: getStatusLabel('LOW_RISK'),
       value: stats?.low_risk ?? 0,
       icon: CheckCircle2,
       tileClass: 'bg-[var(--success-bg)] text-[var(--success-text)]',
     },
     {
-      label: 'Needs review',
+      label: getStatusLabel('REVIEW_REQUIRED'),
       value: stats?.needs_review ?? 0,
       icon: AlertTriangle,
       tileClass: 'bg-[var(--warning-bg)] text-[var(--warning-text)]',
     },
     {
-      label: 'High-risk receipts',
+      label: getStatusLabel('HIGH_RISK'),
       value: stats?.high_risk ?? 0,
       icon: ShieldAlert,
       tileClass: 'bg-[var(--danger-bg)] text-[var(--danger-text)]',
     },
   ];
+
+  const currencySummary = groupTotalsByCurrency(receipts);
 
   return (
     <AppShell
@@ -123,6 +130,28 @@ export default function ReportsPage() {
       subtitle="Verification summary statistics and downloadable receipt audit reports."
     >
       <div className="space-y-6">
+        {(currencySummary.groups.length > 0 || currencySummary.hasUnknownCurrency) && (
+          <div className="rs-card px-5 py-4 flex items-center justify-between gap-3 flex-wrap">
+            <span className="text-[13px] font-medium text-muted">Totals by currency</span>
+            <div className="flex items-center gap-2.5 flex-wrap">
+              {currencySummary.groups.map((grp) => (
+                <span
+                  key={grp.currency}
+                  className="inline-flex items-center gap-1.5 rounded-full bg-soft px-3 py-1 text-[13px] font-semibold text-ink"
+                >
+                  <span>{grp.formatted}</span>
+                  <span className="text-[11px] font-mono text-muted">{grp.currency}</span>
+                </span>
+              ))}
+              {currencySummary.hasUnknownCurrency && (
+                <span className="inline-flex items-center rounded-full bg-[var(--warning-bg)] text-[var(--warning-text)] px-3 py-1 text-[12px] font-semibold">
+                  {currencySummary.unknownCount} with unverified currency
+                </span>
+              )}
+            </div>
+          </div>
+        )}
+
         {statsError ? (
           <ErrorBanner
             title={statsError.title}
@@ -225,7 +254,17 @@ export default function ReportsPage() {
                       row.merchant ?? getFieldInfo(row.receipt?.merchant).value ?? '';
                     const date = row.date ?? getFieldInfo(row.receipt?.date).value ?? '';
                     const total = row.total ?? getFieldInfo(row.receipt?.total).value ?? null;
-                    const badge = getRiskLevelBadge(row.risk?.level);
+                    const rowCurrency =
+                      row.currency ?? getFieldInfo(row.receipt?.currency).value ?? null;
+                    const printedSymbol =
+                      row.currency_symbol ?? row.receipt?.currency_symbol ?? null;
+                    const effectiveLevel =
+                      row.review_status === 'approved'
+                        ? 'LOW_RISK'
+                        : row.review_status === 'rejected'
+                        ? 'HIGH_RISK'
+                        : row.risk?.level;
+                    const badge = getRiskLevelBadge(effectiveLevel);
                     const isDownloading = downloadingId === row.receipt_id;
 
                     return (
@@ -242,7 +281,10 @@ export default function ReportsPage() {
                           {formatReceiptDate(date) || 'Not found'}
                         </td>
                         <td className="px-6 py-4 text-ink font-medium whitespace-nowrap">
-                          {formatCurrency(total) || 'Not found'}
+                          {formatMoney(total, rowCurrency, {
+                            includeCode: Boolean(rowCurrency),
+                            printedSymbol,
+                          }) || 'Not found'}
                         </td>
                         <td className="px-6 py-4 whitespace-nowrap">
                           <StatusPill label={badge.label} tone={badge.tone} showIcon />

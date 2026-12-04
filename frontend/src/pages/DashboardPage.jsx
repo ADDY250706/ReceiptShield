@@ -15,23 +15,38 @@ import StatusPill from '../components/StatusPill';
 import ErrorBanner from '../components/ErrorBanner';
 import DashboardCharts from '../components/DashboardCharts';
 import { getDashboardStats, getReceipts } from '../services/api';
-import { formatCurrency, formatReceiptDate, getFieldInfo } from '../utils/formatters';
-import { DOT_COLORS, getRiskLevelBadge } from '../utils/statusMappings';
+import {
+  formatMoney,
+  formatReceiptDate,
+  getFieldInfo,
+  groupTotalsByCurrency,
+} from '../utils/formatters';
+import {
+  DOT_COLORS,
+  getRiskLevelBadge,
+  getStatusLabel,
+} from '../utils/statusMappings';
 
 const PAGE_SIZE = 10;
+
+function getEffectiveRiskLevel(item) {
+  if (item?.review_status === 'approved') return 'LOW_RISK';
+  if (item?.review_status === 'rejected') return 'HIGH_RISK';
+  return item?.risk?.level || 'REVIEW_REQUIRED';
+}
 
 function computeStatusCounts(receiptList) {
   let low = 0;
   let review = 0;
   let high = 0;
   receiptList.forEach((item) => {
-    const level = item?.risk?.level;
+    const level = getEffectiveRiskLevel(item);
     if (level === 'LOW_RISK') low += 1;
     else if (level === 'HIGH_RISK') high += 1;
-    else if (level === 'REVIEW_REQUIRED') review += 1;
+    else review += 1;
   });
   return {
-    checked: receiptList.length,
+    checked: low + review + high,
     low_risk: low,
     needs_review: review,
     high_risk: high,
@@ -40,18 +55,25 @@ function computeStatusCounts(receiptList) {
 
 function deriveRecentActivity(receipts) {
   return receipts.slice(0, 5).map((item) => {
-    const level = item?.risk?.level;
+    const level = getEffectiveRiskLevel(item);
     const merchant = item.merchant ?? getFieldInfo(item.receipt?.merchant).value ?? 'Receipt';
     const rawDate = item.date ?? getFieldInfo(item.receipt?.date).value;
+    const total = item.total ?? getFieldInfo(item.receipt?.total).value ?? null;
+    const currency = item.currency ?? getFieldInfo(item.receipt?.currency).value ?? null;
+    const printedSymbol = item.currency_symbol ?? item.receipt?.currency_symbol ?? null;
+    const formattedTotal = formatMoney(total, currency, { printedSymbol });
     const dateText = formatReceiptDate(rawDate) || 'Recently checked';
 
-    let label = 'Receipt verified';
+    let label = getStatusLabel('LOW_RISK');
     let dot = DOT_COLORS.green;
 
     if (level === 'HIGH_RISK') {
       label = 'Duplicate or high risk';
       dot = DOT_COLORS.red;
-    } else if (level === 'REVIEW_REQUIRED') {
+    } else if (
+      level === 'REVIEW_REQUIRED' ||
+      (!item.review_status && (item.currency_needs_review || item.receipt?.currency_needs_review))
+    ) {
       label = 'Flagged for review';
       dot = DOT_COLORS.amber;
     }
@@ -60,7 +82,7 @@ function deriveRecentActivity(receipts) {
       id: item.receipt_id,
       label,
       merchant,
-      dateText,
+      dateText: formattedTotal ? `${formattedTotal} · ${dateText}` : dateText,
       dot,
     };
   });
@@ -119,21 +141,38 @@ export default function DashboardPage({ view = 'receipts' }) {
         row.invoice_number ?? getFieldInfo(row.receipt?.invoice_number).value ?? '';
       const date = row.date ?? getFieldInfo(row.receipt?.date).value ?? '';
       const total = row.total ?? getFieldInfo(row.receipt?.total).value ?? null;
+      const currency = row.currency ?? getFieldInfo(row.receipt?.currency).value ?? null;
+      const currencySymbol = row.currency_symbol ?? row.receipt?.currency_symbol ?? null;
+      const currencyNeedsReview = Boolean(
+        row.currency_needs_review ?? row.receipt?.currency_needs_review ?? !currency
+      );
       return {
         receipt_id: row.receipt_id,
         merchant,
         invoice_number: invoice,
         date,
         total,
+        currency,
+        currencySymbol,
+        currencyNeedsReview,
+        review_status: row.review_status || null,
+        reviewed_by: row.reviewed_by || null,
+        reviewed_at: row.reviewed_at || null,
+        effectiveLevel: getEffectiveRiskLevel(row),
         risk: row.risk,
       };
     });
   }, [receipts]);
 
+  const currencySummary = useMemo(
+    () => groupTotalsByCurrency(normalizedRows),
+    [normalizedRows]
+  );
+
   const filteredAndSorted = useMemo(() => {
     const query = searchQuery.trim().toLowerCase();
     const filtered = normalizedRows.filter((row) => {
-      const matchesRisk = riskFilter === 'ALL' || row.risk?.level === riskFilter;
+      const matchesRisk = riskFilter === 'ALL' || row.effectiveLevel === riskFilter;
       if (!matchesRisk) return false;
       if (!query) return true;
       return (
@@ -171,28 +210,33 @@ export default function DashboardPage({ view = 'receipts' }) {
     setCurrentPage(1);
   }, [searchQuery, riskFilter, sortBy]);
 
+  const passedCount = Number(stats.low_risk ?? 0);
+  const needsReviewCount = Number(stats.needs_review ?? 0);
+  const highRiskCount = Number(stats.high_risk ?? 0);
+  const checkedCount = passedCount + needsReviewCount + highRiskCount;
+
   const statCards = [
     {
-      label: 'Checked',
-      value: stats.checked ?? 0,
+      label: getStatusLabel('checked'),
+      value: checkedCount,
       icon: FileCheck2,
       tileClass: 'bg-active-nav-bg text-active-nav-text',
     },
     {
-      label: 'Low risk',
-      value: stats.low_risk ?? 0,
+      label: getStatusLabel('LOW_RISK'),
+      value: passedCount,
       icon: CheckCircle2,
       tileClass: 'bg-[var(--success-bg)] text-[var(--success-text)]',
     },
     {
-      label: 'Needs review',
-      value: stats.needs_review ?? 0,
+      label: getStatusLabel('REVIEW_REQUIRED'),
+      value: needsReviewCount,
       icon: AlertTriangle,
       tileClass: 'bg-[var(--warning-bg)] text-[var(--warning-text)]',
     },
     {
-      label: 'High risk',
-      value: stats.high_risk ?? 0,
+      label: getStatusLabel('HIGH_RISK'),
+      value: highRiskCount,
       icon: ShieldAlert,
       tileClass: 'bg-[var(--danger-bg)] text-[var(--danger-text)]',
     },
@@ -304,6 +348,31 @@ export default function DashboardPage({ view = 'receipts' }) {
           </div>
         ) : (
           <>
+            {/* Per-currency aggregate totals (never sums mixed currencies together) */}
+            {(currencySummary.groups.length > 0 || currencySummary.hasUnknownCurrency) && (
+              <div className="rs-card px-5 py-4 flex items-center justify-between gap-3 flex-wrap">
+                <div className="text-[13px] font-medium text-muted">
+                  Totals by currency
+                </div>
+                <div className="flex items-center gap-2.5 flex-wrap">
+                  {currencySummary.groups.map((grp) => (
+                    <span
+                      key={grp.currency}
+                      className="inline-flex items-center gap-1.5 rounded-full bg-soft px-3 py-1 text-[13px] font-semibold text-ink"
+                    >
+                      <span>{grp.formatted}</span>
+                      <span className="text-[11px] font-mono text-muted">{grp.currency}</span>
+                    </span>
+                  ))}
+                  {currencySummary.hasUnknownCurrency && (
+                    <span className="inline-flex items-center rounded-full bg-[var(--warning-bg)] text-[var(--warning-text)] px-3 py-1 text-[12px] font-semibold">
+                      {currencySummary.unknownCount} with unverified currency
+                    </span>
+                  )}
+                </div>
+              </div>
+            )}
+
             {/* Charts */}
             <DashboardCharts stats={stats} receipts={receipts} />
 
@@ -339,9 +408,9 @@ export default function DashboardPage({ view = 'receipts' }) {
                     className="rs-input !w-auto min-w-[150px]"
                   >
                     <option value="ALL">All statuses</option>
-                    <option value="LOW_RISK">Low risk</option>
-                    <option value="REVIEW_REQUIRED">Needs review</option>
-                    <option value="HIGH_RISK">High risk</option>
+                    <option value="LOW_RISK">{getStatusLabel('LOW_RISK')}</option>
+                    <option value="REVIEW_REQUIRED">{getStatusLabel('REVIEW_REQUIRED')}</option>
+                    <option value="HIGH_RISK">{getStatusLabel('HIGH_RISK')}</option>
                   </select>
                 </div>
 
@@ -401,7 +470,9 @@ export default function DashboardPage({ view = 'receipts' }) {
                     </thead>
                     <tbody className="divide-y divide-line text-[14px]">
                       {pageRows.map((row) => {
-                        const badge = getRiskLevelBadge(row.risk?.level);
+                        const badge = getRiskLevelBadge(row.effectiveLevel);
+                        const isReviewed =
+                          row.review_status === 'approved' || row.review_status === 'rejected';
                         return (
                           <tr
                             key={row.receipt_id}
@@ -418,13 +489,34 @@ export default function DashboardPage({ view = 'receipts' }) {
                               </Link>
                             </td>
                             <td className="px-5 sm:px-6 py-4 text-ink font-medium whitespace-nowrap">
-                              {formatCurrency(row.total, row.currency) || 'Not found'}
+                              <div className="inline-flex items-center gap-2">
+                                <span>
+                                  {formatMoney(row.total, row.currency, {
+                                    printedSymbol: row.currencySymbol,
+                                  }) || 'Not found'}
+                                </span>
+                                {row.total !== null && row.currencyNeedsReview && (
+                                  <span
+                                    title="Currency needs confirmation"
+                                    className="rounded-full bg-[var(--warning-bg)] text-[var(--warning-text)] px-2 py-0.5 text-[11px] font-semibold"
+                                  >
+                                    Unconfirmed
+                                  </span>
+                                )}
+                              </div>
                             </td>
                             <td className="px-5 sm:px-6 py-4 text-muted whitespace-nowrap">
                               {formatReceiptDate(row.date) || 'Not found'}
                             </td>
                             <td className="px-5 sm:px-6 py-4 text-right whitespace-nowrap">
-                              <StatusPill label={badge.label} tone={badge.tone} showDot />
+                              <div className="inline-flex items-center justify-end gap-1.5">
+                                <StatusPill label={badge.label} tone={badge.tone} showIcon />
+                                {isReviewed && badge.label !== 'Reviewed' && (
+                                  <span className="inline-flex items-center rounded-full border border-line bg-soft px-2 py-0.5 text-[11px] font-semibold text-muted">
+                                    Reviewed
+                                  </span>
+                                )}
+                              </div>
                             </td>
                           </tr>
                         );

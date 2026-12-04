@@ -6,7 +6,7 @@ import StatusPill from '../components/StatusPill';
 import ErrorBanner from '../components/ErrorBanner';
 import { analyzeReceipt, getReceipts, MAX_FILE_MB, validateReceiptFile } from '../services/api';
 import { getRiskLevelBadge } from '../utils/statusMappings';
-import { formatReceiptDate, getFieldInfo } from '../utils/formatters';
+import { formatMoney, formatReceiptDate, getFieldInfo } from '../utils/formatters';
 import { useToast } from '../context/ToastContext';
 
 function getFriendlyUploadError(err) {
@@ -365,19 +365,32 @@ export default function UploadPage() {
           ) : (
             <ul className="mt-3 divide-y divide-line">
               {recentReceipts.map((item) => {
-                const badge = getRiskLevelBadge(item.risk?.level);
+                const effectiveLevel =
+                  item.review_status === 'approved'
+                    ? 'LOW_RISK'
+                    : item.review_status === 'rejected'
+                    ? 'HIGH_RISK'
+                    : item.risk?.level;
+                const badge = getRiskLevelBadge(effectiveLevel);
                 const merchantName =
                   item.merchant ?? getFieldInfo(item.receipt?.merchant).value;
                 const rawDate = item.date ?? getFieldInfo(item.receipt?.date).value;
                 const dateLabel = formatReceiptDate(rawDate) || '—';
+                const total = item.total ?? getFieldInfo(item.receipt?.total).value ?? null;
+                const currency = item.currency ?? getFieldInfo(item.receipt?.currency).value ?? null;
+                const printedSymbol = item.currency_symbol ?? item.receipt?.currency_symbol ?? null;
+                const amountLabel = formatMoney(total, currency, { printedSymbol });
                 return (
                   <li key={item.receipt_id}>
                     <Link
                       to={`/receipts/${item.receipt_id}`}
-                      className="py-3.5 grid grid-cols-[1fr_auto_auto] sm:grid-cols-3 items-center gap-3 hover:bg-soft -mx-3 px-3 rounded-[12px] transition-colors duration-150"
+                      className="py-3.5 grid grid-cols-[1fr_auto_auto] sm:grid-cols-4 items-center gap-3 hover:bg-soft -mx-3 px-3 rounded-[12px] transition-colors duration-150"
                     >
                       <span className="text-[14px] font-semibold text-ink truncate min-w-0">
                         {merchantName || 'Not found'}
+                      </span>
+                      <span className="text-[13px] font-medium text-ink hidden sm:inline text-right whitespace-nowrap">
+                        {amountLabel || '—'}
                       </span>
                       <span className="text-[13px] text-muted sm:text-center whitespace-nowrap">
                         {dateLabel}
