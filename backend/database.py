@@ -60,6 +60,7 @@ def _ensure_receipt_columns(connection: sqlite3.Connection):
         ("paid_by", "TEXT"),
         ("paid_at", "TEXT"),
         ("checked_at", "TEXT"),
+        ("visual_dhash", "TEXT"),
     ]
     for col_name, col_def in migrations:
         if col_name not in existing_cols:
@@ -127,6 +128,7 @@ def initialize_db():
                 paid_by TEXT,
                 paid_at TEXT,
                 checked_at TEXT,
+                visual_dhash TEXT,
                 status TEXT NOT NULL DEFAULT 'PROCESSING',
                 result_json TEXT,
                 created_at TEXT NOT NULL
@@ -151,9 +153,9 @@ def create_receipt(upload_data: dict, user_id: str):
         connection.execute("""
             INSERT INTO receipts (
                 receipt_id, user_id, original_filename, stored_filename,
-                file_type, file_size, sha256, status, created_at
+                file_type, file_size, sha256, visual_dhash, status, created_at
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """, (
             upload_data["receipt_id"],
             user_id,
@@ -162,6 +164,7 @@ def create_receipt(upload_data: dict, user_id: str):
             upload_data["file_type"],
             upload_data["file_size"],
             upload_data["sha256"],
+            upload_data.get("visual_dhash"),
             "PROCESSING",
             created_at,
         ))

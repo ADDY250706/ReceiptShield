@@ -1,13 +1,16 @@
+import asyncio
 from contextlib import asynccontextmanager
 import copy
 import csv
 from datetime import datetime, timezone
+import inspect
 import io
 import json
 from pathlib import Path
+import time
 
 import traceback
-from typing import Literal
+from typing import Any, Callable, Literal
 
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
@@ -67,7 +70,11 @@ from backend.upload import save_receipt
 from backend.ai_service import analyze_receipt_file
 from backend.normalizer import normalize_ai_result
 from backend.verification import verify_receipt
-from backend.duplicate_detector import detect_duplicates
+from backend.duplicate_detector import (
+    check_transaction_duplicate,
+    detect_duplicates,
+    detect_file_duplicates,
+)
 from backend.risk_engine import calculate_risk
 
 
@@ -228,88 +235,110 @@ async def current_user(user: dict = Depends(get_current_user)):
     }
 
 
-@api_router.post("/receipts/analyze")
-async def analyze_uploaded_receipt(
-    file: UploadFile = File(...),
-    user: dict = Depends(get_current_user),
-):
-    user_id = user["uid"]
+def _call_analyze_receipt_file(
+    stored_path: str,
+    stage_callback: Callable[[str, str, dict[str, Any] | None], None] | None = None,
+) -> dict[str, Any]:
+    """Invoke analyze_receipt_file while remaining compatible with 1-arg test mocks."""
+    if stage_callback is not None:
+        try:
+            sig = inspect.signature(analyze_receipt_file)
+            if "on_stage" in sig.parameters:
+                return analyze_receipt_file(stored_path, on_stage=stage_callback)
+        except (TypeError, ValueError):
+            pass
+    res = analyze_receipt_file(stored_path)
+    if stage_callback is not None:
+        stage_callback("preprocessing", "done", None)
+        stage_callback("extracting", "done", None)
+        stage_callback("tampering", "done", None)
+    return res
 
-    # 1. Validate and store the original upload.
-    upload_data = await save_receipt(file)
 
-    try:
-        # 2. Run Gemini extraction and visual analysis off the event loop.
-        raw_ai_result = await run_in_threadpool(
-            analyze_receipt_file,
-            upload_data["stored_path"],
-        )
+async def _run_analyze_pipeline(
+    upload_data: dict,
+    user_id: str,
+    emit_stage: Callable[[str, str, dict[str, Any] | None], None] | None = None,
+) -> dict:
+    pipeline_t0 = time.perf_counter()
 
-        # 3. Convert Isha's flat AI output to our API structure.
-        normalized = normalize_ai_result(raw_ai_result)
-        receipt = normalized["receipt"]
+    def _emit(stage: str, status: str, meta: dict[str, Any] | None = None) -> None:
+        if emit_stage is not None:
+            emit_stage(stage, status, meta)
 
-        # 4. Run independent financial checks.
-        verification = verify_receipt(receipt)
+    _emit("preprocessing", "active", None)
 
-        # 5. Check duplicates BEFORE inserting this receipt.
-        duplicates = detect_duplicates(
-            upload_data,
-            receipt,
-            user_id,
-        )
+    # 1. Run AI analysis (Gemini extraction + tampering) concurrently with file/visual duplicate checks.
+    raw_ai_result, file_dups = await asyncio.gather(
+        run_in_threadpool(_call_analyze_receipt_file, upload_data["stored_path"], _emit),
+        run_in_threadpool(detect_file_duplicates, upload_data, user_id),
+    )
 
-        verification["duplicate"] = duplicates
+    _emit("verifying", "active", None)
+    t_ver0 = time.perf_counter()
 
-        # 6. Calculate explainable review risk.
-        risk = calculate_risk(
-            verification,
-            duplicates,
-            normalized["tampering_analysis"],
-            receipt,
-        )
+    # 2. Convert flat AI output to canonical API structure and verify arithmetic/dates/tx duplicates.
+    normalized = normalize_ai_result(raw_ai_result)
+    receipt = normalized["receipt"]
 
-        source_metadata = normalized["source_metadata"]
+    verification, transaction_dup = await asyncio.gather(
+        run_in_threadpool(verify_receipt, receipt),
+        run_in_threadpool(check_transaction_duplicate, receipt, user_id),
+    )
 
-        image_width = source_metadata.get("image_width")
-        image_height = source_metadata.get("image_height")
+    duplicates = {
+        "exact_file": file_dups["exact_file"],
+        "transaction": transaction_dup,
+        "visual_similarity": file_dups["visual_similarity"],
+    }
+    verification["duplicate"] = duplicates
+    _emit("verifying", "done", {"duration_ms": round((time.perf_counter() - t_ver0) * 1000, 1)})
 
-        ocr_pages = []
+    # 3. Calculate risk, automatic decision, and persist result.
+    _emit("finalizing", "active", None)
+    t_fin0 = time.perf_counter()
 
-        if image_width and image_height:
-            ocr_pages.append({
-                "page": 1,
-                "width": int(image_width),
-                "height": int(image_height),
-            })
-        # 7. Evaluate server-side automatic decision workflow.
-        decision_info = evaluate_system_decision(
-            verification=verification,
-            duplicates=duplicates,
-            tampering_analysis=normalized["tampering_analysis"],
-            receipt=receipt,
-            risk=risk,
-        )
-        checked_at = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    risk = calculate_risk(
+        verification,
+        duplicates,
+        normalized["tampering_analysis"],
+        receipt,
+    )
 
-        result = {
-            "receipt_id": upload_data["receipt_id"],
-            "status": "COMPLETED",
-            "checked_at": checked_at,
-            "receipt": receipt,
-            # The current AI output doesn't provide raw OCR text or page data.
-            # Raw OCR text is unavailable, but original image dimensions are preserved.
-            "ocr": {"pages": ocr_pages},
-            "verification": verification,
-            "tampering_analysis": normalized["tampering_analysis"],
-            "risk": risk,
-            "recommendation": risk.get("recommendation", ""),
-            "parser_metadata": normalized["parser_metadata"],
-            "source_metadata": normalized["source_metadata"],
-            **decision_info,
-        }
+    source_metadata = normalized["source_metadata"]
+    image_width = source_metadata.get("image_width")
+    image_height = source_metadata.get("image_height")
+    ocr_pages = (
+        [{"page": 1, "width": int(image_width), "height": int(image_height)}]
+        if image_width and image_height
+        else []
+    )
 
-        # 7. Persist only after analysis has succeeded.
+    decision_info = evaluate_system_decision(
+        verification=verification,
+        duplicates=duplicates,
+        tampering_analysis=normalized["tampering_analysis"],
+        receipt=receipt,
+        risk=risk,
+    )
+    checked_at = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    result = {
+        "receipt_id": upload_data["receipt_id"],
+        "status": "COMPLETED",
+        "checked_at": checked_at,
+        "receipt": receipt,
+        "ocr": {"pages": ocr_pages},
+        "verification": verification,
+        "tampering_analysis": normalized["tampering_analysis"],
+        "risk": risk,
+        "recommendation": risk.get("recommendation", ""),
+        "parser_metadata": normalized["parser_metadata"],
+        "source_metadata": normalized["source_metadata"],
+        **decision_info,
+    }
+
+    def _persist() -> dict:
         create_receipt(upload_data, user_id)
         update_receipt_result(
             upload_data["receipt_id"],
@@ -317,15 +346,38 @@ async def analyze_uploaded_receipt(
             result,
             status="COMPLETED",
         )
-
         saved = get_receipt(upload_data["receipt_id"], user_id)
         return _serialize_receipt_response(saved) if saved else result
+
+    final_payload = await run_in_threadpool(_persist)
+    _emit(
+        "finalizing",
+        "done",
+        {
+            "duration_ms": round((time.perf_counter() - t_fin0) * 1000, 1),
+            "total_ms": round((time.perf_counter() - pipeline_t0) * 1000, 1),
+        },
+    )
+    return final_payload
+
+
+@api_router.post("/receipts/analyze")
+async def analyze_uploaded_receipt(
+    file: UploadFile = File(...),
+    user: dict = Depends(get_current_user),
+):
+    user_id = user["uid"]
+
+    # Validate and store the original upload.
+    upload_data = await save_receipt(file)
+
+    try:
+        return await _run_analyze_pipeline(upload_data, user_id)
 
     except HTTPException:
         raise
 
     except Exception as exc:
-        # Do not expose internal AI, database, or credential errors.
         stored_path = Path(upload_data["stored_path"])
         stored_path.unlink(missing_ok=True)
 
@@ -335,6 +387,64 @@ async def analyze_uploaded_receipt(
             status_code=500,
             detail="Receipt analysis failed. Please try again.",
         )
+
+
+@api_router.post("/receipts/analyze/stream")
+async def analyze_uploaded_receipt_stream(
+    file: UploadFile = File(...),
+    user: dict = Depends(get_current_user),
+):
+    user_id = user["uid"]
+    t_up0 = time.perf_counter()
+    upload_data = await save_receipt(file)
+    upload_ms = round((time.perf_counter() - t_up0) * 1000, 1)
+
+    loop = asyncio.get_running_loop()
+    queue: asyncio.Queue[tuple[str, dict] | None] = asyncio.Queue()
+
+    def _enqueue(event_name: str, payload: dict) -> None:
+        loop.call_soon_threadsafe(queue.put_nowait, (event_name, payload))
+
+    def _emit_stage(stage: str, status: str, meta: dict[str, Any] | None = None) -> None:
+        _enqueue("stage", {"stage": stage, "status": status, "meta": meta or {}})
+
+    _enqueue("stage", {"stage": "uploading", "status": "done", "meta": {"duration_ms": upload_ms}})
+
+    async def _worker() -> None:
+        try:
+            payload = await _run_analyze_pipeline(upload_data, user_id, emit_stage=_emit_stage)
+            _enqueue("result", payload)
+        except Exception as exc:
+            stored_path = Path(upload_data["stored_path"])
+            stored_path.unlink(missing_ok=True)
+            print(f"Streaming receipt analysis failed: {type(exc).__name__}: {exc}")
+            detail = exc.detail if isinstance(exc, HTTPException) else "Receipt analysis failed. Please try again."
+            _enqueue("error", {"detail": str(detail)})
+        finally:
+            loop.call_soon_threadsafe(queue.put_nowait, None)
+
+    worker_task = asyncio.create_task(_worker())
+
+    async def _event_stream():
+        try:
+            while True:
+                item = await queue.get()
+                if item is None:
+                    break
+                event_name, payload = item
+                yield f"event: {event_name}\ndata: {json.dumps(payload, default=str)}\n\n"
+        finally:
+            if not worker_task.done():
+                worker_task.cancel()
+
+    return StreamingResponse(
+        _event_stream(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "X-Accel-Buffering": "no",
+        },
+    )
 
 
 _SORT_OPTIONS = {

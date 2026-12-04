@@ -1,11 +1,14 @@
 
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from ai_engine import analyze_receipt
 
 
-def analyze_receipt_file(file_path: str | Path) -> dict[str, Any]:
+def analyze_receipt_file(
+    file_path: str | Path,
+    on_stage: Callable[[str, str, dict[str, Any] | None], None] | None = None,
+) -> dict[str, Any]:
     """
     Send a stored receipt to the AI engine and return its analysis.
     """
@@ -18,7 +21,8 @@ def analyze_receipt_file(file_path: str | Path) -> dict[str, Any]:
     result = analyze_receipt(
         image_source=str(path),
         filename=path.name,
-        save_artifacts=False
+        save_artifacts=False,
+        on_stage=on_stage,
     )
 
     if not isinstance(result, dict):
