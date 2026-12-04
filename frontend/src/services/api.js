@@ -142,6 +142,13 @@ function handleHttpError(status, payload) {
   if (status === 404) {
     return new ApiError('NOT_FOUND', 'We could not find that resource.', status);
   }
+  if (status === 403) {
+    return new ApiError(
+      'FORBIDDEN',
+      'You do not have permission to perform this action.',
+      status
+    );
+  }
   if (status === 429) {
     return new ApiError(
       'RATE_LIMITED',
@@ -338,6 +345,52 @@ export async function updateUserProfile(profileData) {
   const payload = await response.json().catch(() => null);
   if (!response.ok) {
     throw handleHttpError(response.status, payload);
+  }
+  return payload;
+}
+
+export async function reviewReceipt(receiptId, decision, note = '') {
+  const response = await authorizedFetch(
+    `/api/receipts/${encodeURIComponent(receiptId)}/review`,
+    {
+      method: 'PATCH',
+      headers: {
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        decision,
+        note: typeof note === 'string' && note.trim() ? note.trim() : null,
+      }),
+    }
+  );
+  const payload = await response.json().catch(() => null);
+  if (!response.ok) {
+    throw handleHttpError(response.status, payload);
+  }
+  if (payload?.receipt_id) {
+    receiptCache.set(payload.receipt_id, payload);
+  }
+  return payload;
+}
+
+export async function confirmReceiptCurrency(receiptId, currency) {
+  const path = `/api/receipts/${encodeURIComponent(receiptId)}/currency`;
+  const requestUrl = `${API_BASE_URL}${path}`;
+  const response = await authorizedFetch(path, {
+    method: 'PATCH',
+    headers: {
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({ currency }),
+  });
+  const payload = await response.json().catch(() => null);
+  if (!response.ok) {
+    const err = handleHttpError(response.status, payload);
+    err.url = response.url || requestUrl;
+    throw err;
+  }
+  if (payload?.receipt_id) {
+    receiptCache.set(payload.receipt_id, payload);
   }
   return payload;
 }
