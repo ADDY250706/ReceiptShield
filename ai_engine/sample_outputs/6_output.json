@@ -4,49 +4,80 @@
   "date": "2019-07-26",
   "time": "22:56:49",
   "currency": "USD",
+  "currency_symbol": null,
+  "currency_confidence": "high",
+  "currency_needs_review": false,
   "subtotal": 35.95,
+  "subtotal_minor_units": 3595,
   "discount": 8.99,
+  "discount_minor_units": 899,
   "tax_rate": null,
   "tax": 2.98,
+  "tax_minor_units": 298,
+  "tax_breakdown": [],
   "additional_charges": null,
+  "additional_charges_minor_units": null,
+  "round_off": null,
+  "round_off_minor_units": null,
   "total": 47.02,
+  "total_minor_units": 4702,
+  "has_unparsed_taxes": false,
+  "has_unparsed_adjustments": false,
   "payment_method": null,
   "items": [
     {
       "description": "Dal Fry",
       "quantity": 1.0,
       "unit_price": 10.99,
-      "total_price": 10.99
+      "total_price": 10.99,
+      "unit_price_minor_units": 1099,
+      "total_price_minor_units": 1099,
+      "currency": "USD"
     },
     {
       "description": "Paneer Butter Masala",
       "quantity": 1.0,
       "unit_price": 12.99,
-      "total_price": 12.99
+      "total_price": 12.99,
+      "unit_price_minor_units": 1299,
+      "total_price_minor_units": 1299,
+      "currency": "USD"
     },
     {
       "description": "rice",
       "quantity": 2.0,
       "unit_price": 1.99,
-      "total_price": 3.98
+      "total_price": 3.98,
+      "unit_price_minor_units": 199,
+      "total_price_minor_units": 398,
+      "currency": "USD"
     },
     {
       "description": "Deccan Special Biryani",
       "quantity": 1.0,
       "unit_price": 14.99,
-      "total_price": 14.99
+      "total_price": 14.99,
+      "unit_price_minor_units": 1499,
+      "total_price_minor_units": 1499,
+      "currency": "USD"
     },
     {
       "description": "rice",
       "quantity": 1.0,
       "unit_price": 1.99,
-      "total_price": 1.99
+      "total_price": 1.99,
+      "unit_price_minor_units": 199,
+      "total_price_minor_units": 199,
+      "currency": "USD"
     },
     {
       "description": "Online Offer",
       "quantity": 1.0,
       "unit_price": -8.99,
-      "total_price": -8.99
+      "total_price": -8.99,
+      "unit_price_minor_units": -899,
+      "total_price_minor_units": -899,
+      "currency": "USD"
     }
   ],
   "confidence": {
