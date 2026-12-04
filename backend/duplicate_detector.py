@@ -1,12 +1,17 @@
+from decimal import Decimal
+from pathlib import Path
 
-from decimal import Decimal, InvalidOperation
-
-from backend.database import get_connection, find_exact_duplicate
+from backend.currency import (
+    quantize_decimal,
+    to_decimal,
+    to_minor_units,
+    validate_currency_code,
+)
+from backend.database import find_exact_duplicate, get_connection, get_dismissed_match_ids
 
 
 def normalize_text(value):
     """Normalize text before comparing receipt fields."""
-
     if value is None:
         return None
 
@@ -14,74 +19,142 @@ def normalize_text(value):
     return cleaned or None
 
 
-def normalize_amount(value):
-    """Normalize monetary values for transaction comparison."""
-
-    if value is None:
+def normalize_amount(value, currency: str | None = None) -> Decimal | None:
+    """Normalize monetary values using exact currency decimal precision."""
+    dec = to_decimal(value, currency=currency)
+    if dec is None:
         return None
-
-    try:
-        return Decimal(str(value)).quantize(Decimal("0.01"))
-    except (InvalidOperation, ValueError, TypeError):
-        return None
+    return quantize_decimal(dec, currency=currency)
 
 
-def check_exact_duplicate(sha256: str, user_id: str):
-    """Check whether this exact file was previously uploaded."""
-
+def check_exact_duplicate(
+    sha256: str,
+    user_id: str,
+    *,
+    exclude_receipt_id: str | None = None,
+    dismissed_ids: set[str] | None = None,
+):
+    """Check whether this exact file was previously uploaded (excluding dismissed pairs)."""
     if not sha256 or not user_id:
         return {
             "status": "NOT_CHECKED",
-            "matched_receipt_id": None
+            "matched_receipt_id": None,
         }
 
-    matched_id = find_exact_duplicate(sha256, user_id)
+    matched_id = find_exact_duplicate(
+        sha256,
+        user_id,
+        exclude_receipt_id=exclude_receipt_id,
+        exclude_ids=dismissed_ids,
+    )
 
     return {
         "status": "MATCH" if matched_id else "CLEAR",
-        "matched_receipt_id": matched_id
+        "matched_receipt_id": matched_id,
     }
 
 
-def check_transaction_duplicate(receipt: dict, user_id: str):
+def check_transaction_duplicate(
+    receipt: dict,
+    user_id: str,
+    *,
+    exclude_receipt_id: str | None = None,
+    dismissed_ids: set[str] | None = None,
+):
     """
     Find a previously uploaded receipt with matching transaction details.
 
-    All four fields must be present before comparison.
+    Currency-aware: two receipts with the same amount but different currencies
+    (or known currency vs unknown legacy record) are NEVER treated as duplicates.
     """
-
     merchant = normalize_text(receipt.get("merchant"))
     receipt_number = normalize_text(
-        receipt.get("receipt_number")
+        receipt.get("invoice_number") or receipt.get("receipt_number")
     )
     receipt_date = normalize_text(receipt.get("date"))
-    total = normalize_amount(receipt.get("total"))
+    currency, is_valid_currency = validate_currency_code(receipt.get("currency"))
+    total_dec = normalize_amount(receipt.get("total"), currency=currency)
+    total_minor = to_minor_units(total_dec, currency=currency)
 
-    if not all([merchant, receipt_number, receipt_date]) or total is None:
+    if not is_valid_currency:
         return {
             "status": "NOT_CHECKED",
             "matched_receipt_id": None,
-            "message": "Insufficient transaction details for comparison."
+            "message": "Invalid currency prevents transaction duplicate comparison.",
         }
 
+    if not all([merchant, receipt_number, receipt_date]) or total_dec is None:
+        return {
+            "status": "NOT_CHECKED",
+            "matched_receipt_id": None,
+            "message": "Insufficient transaction details for comparison.",
+        }
+
+    excluded = set(dismissed_ids or set())
+    if exclude_receipt_id:
+        excluded.add(exclude_receipt_id)
+
+    exclude_clause = ""
+    exclude_params: list[str] = []
+    if excluded:
+        placeholders = ", ".join("?" for _ in excluded)
+        exclude_clause = f"AND receipt_id NOT IN ({placeholders})"
+        exclude_params = list(excluded)
+
     with get_connection() as connection:
-        row = connection.execute("""
-            SELECT receipt_id
-            FROM receipts
-            WHERE user_id = ?
-              AND LOWER(TRIM(merchant)) = ?
-              AND LOWER(TRIM(receipt_number)) = ?
-              AND receipt_date = ?
-              AND total = ?
-            ORDER BY created_at DESC
-            LIMIT 1
-        """, (
-            user_id,
-            merchant,
-            receipt_number,
-            receipt_date,
-            float(total)
-        )).fetchone()
+        if currency is not None:
+            row = connection.execute(
+                f"""
+                SELECT receipt_id
+                FROM receipts
+                WHERE user_id = ?
+                  {exclude_clause}
+                  AND LOWER(TRIM(merchant)) = ?
+                  AND LOWER(TRIM(receipt_number)) = ?
+                  AND receipt_date = ?
+                  AND UPPER(TRIM(currency)) = ?
+                  AND (
+                    (total_minor_units IS NOT NULL AND total_minor_units = ?)
+                    OR (total_minor_units IS NULL AND total = ?)
+                  )
+                ORDER BY created_at ASC
+                LIMIT 1
+                """,
+                (
+                    user_id,
+                    *exclude_params,
+                    merchant,
+                    receipt_number,
+                    receipt_date,
+                    currency,
+                    total_minor,
+                    float(total_dec),
+                ),
+            ).fetchone()
+        else:
+            row = connection.execute(
+                f"""
+                SELECT receipt_id
+                FROM receipts
+                WHERE user_id = ?
+                  {exclude_clause}
+                  AND LOWER(TRIM(merchant)) = ?
+                  AND LOWER(TRIM(receipt_number)) = ?
+                  AND receipt_date = ?
+                  AND currency IS NULL
+                  AND total = ?
+                ORDER BY created_at ASC
+                LIMIT 1
+                """,
+                (
+                    user_id,
+                    *exclude_params,
+                    merchant,
+                    receipt_number,
+                    receipt_date,
+                    float(total_dec),
+                ),
+            ).fetchone()
 
     matched_id = row["receipt_id"] if row else None
 
@@ -92,33 +165,137 @@ def check_transaction_duplicate(receipt: dict, user_id: str):
             "A receipt with matching transaction details was found."
             if matched_id
             else "No matching transaction was found."
-        )
+        ),
+    }
+
+
+def _compute_dhash_int(image_path: str | Path) -> int | None:
+    """Compute a 64-bit difference hash (dHash) for raster receipt images."""
+    try:
+        import cv2
+    except Exception:
+        return None
+    path = Path(image_path)
+    if not path.is_file() or path.suffix.lower() == ".pdf":
+        return None
+    img = cv2.imread(str(path), cv2.IMREAD_GRAYSCALE)
+    if img is None:
+        return None
+    resized = cv2.resize(img, (9, 8), interpolation=cv2.INTER_AREA)
+    diff = resized[:, 1:] > resized[:, :-1]
+    hash_val = 0
+    for bit in diff.flatten():
+        hash_val = (hash_val << 1) | int(bool(bit))
+    return hash_val
+
+
+def check_visual_duplicate(
+    upload_data: dict,
+    user_id: str,
+    *,
+    exclude_receipt_id: str | None = None,
+    dismissed_ids: set[str] | None = None,
+):
+    """Compare receipt image perceptual similarity against earlier user uploads."""
+    stored_path = upload_data.get("stored_path")
+    if not stored_path or not user_id:
+        return {
+            "status": "NOT_CHECKED",
+            "similarity": None,
+            "matched_receipt_id": None,
+        }
+
+    target_hash = _compute_dhash_int(stored_path)
+    if target_hash is None:
+        return {
+            "status": "NOT_CHECKED",
+            "similarity": None,
+            "matched_receipt_id": None,
+        }
+
+    excluded = set(dismissed_ids or set())
+    if exclude_receipt_id:
+        excluded.add(exclude_receipt_id)
+
+    originals_dir = Path(__file__).resolve().parent.parent / "storage" / "originals"
+    with get_connection() as connection:
+        rows = connection.execute(
+            """
+            SELECT receipt_id, stored_filename
+            FROM receipts
+            WHERE user_id = ? AND status = 'COMPLETED'
+            ORDER BY created_at ASC
+            """,
+            (user_id,),
+        ).fetchall()
+
+    best_id = None
+    best_sim = 0.0
+    for row in rows:
+        rid = row["receipt_id"]
+        if rid in excluded:
+            continue
+        cand_path = originals_dir / row["stored_filename"]
+        cand_hash = _compute_dhash_int(cand_path)
+        if cand_hash is None:
+            continue
+        dist = (target_hash ^ cand_hash).bit_count()
+        sim = round(1.0 - (dist / 64.0), 4)
+        if sim > best_sim:
+            best_sim = sim
+            best_id = rid
+
+    if best_id and best_sim >= 0.88:
+        return {
+            "status": "MATCH" if best_sim >= 0.95 else "POTENTIAL_MATCH",
+            "similarity": best_sim,
+            "matched_receipt_id": best_id,
+        }
+
+    return {
+        "status": "CLEAR",
+        "similarity": best_sim if best_id else 0.0,
+        "matched_receipt_id": None,
     }
 
 
 def detect_duplicates(
     upload_data: dict,
     receipt: dict,
-    user_id: str
+    user_id: str,
+    *,
+    exclude_receipt_id: str | None = None,
 ):
-    """Run exact-file and transaction duplicate checks."""
+    """Run exact-file, transaction, and visual-similarity duplicate checks."""
+    dismissed_ids = (
+        get_dismissed_match_ids(exclude_receipt_id, user_id)
+        if exclude_receipt_id
+        else set()
+    )
 
     exact = check_exact_duplicate(
         upload_data.get("sha256"),
-        user_id
+        user_id,
+        exclude_receipt_id=exclude_receipt_id,
+        dismissed_ids=dismissed_ids,
     )
 
     transaction = check_transaction_duplicate(
         receipt,
-        user_id
+        user_id,
+        exclude_receipt_id=exclude_receipt_id,
+        dismissed_ids=dismissed_ids,
+    )
+
+    visual = check_visual_duplicate(
+        upload_data,
+        user_id,
+        exclude_receipt_id=exclude_receipt_id,
+        dismissed_ids=dismissed_ids,
     )
 
     return {
         "exact_file": exact,
         "transaction": transaction,
-        "visual_similarity": {
-            "status": "NOT_CHECKED",
-            "similarity": None,
-            "matched_receipt_id": None
-        }
+        "visual_similarity": visual,
     }
