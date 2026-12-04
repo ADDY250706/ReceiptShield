@@ -212,6 +212,8 @@ def check_visual_duplicate(
             "similarity": None,
             "matched_receipt_id": None,
         }
+    if isinstance(upload_data, dict):
+        upload_data["visual_dhash"] = f"{target_hash:016x}"
 
     excluded = set(dismissed_ids or set())
     if exclude_receipt_id:
@@ -221,7 +223,7 @@ def check_visual_duplicate(
     with get_connection() as connection:
         rows = connection.execute(
             """
-            SELECT receipt_id, stored_filename
+            SELECT receipt_id, stored_filename, visual_dhash
             FROM receipts
             WHERE user_id = ? AND status = 'COMPLETED'
             ORDER BY created_at ASC
@@ -229,21 +231,39 @@ def check_visual_duplicate(
             (user_id,),
         ).fetchall()
 
-    best_id = None
-    best_sim = 0.0
-    for row in rows:
-        rid = row["receipt_id"]
-        if rid in excluded:
-            continue
-        cand_path = originals_dir / row["stored_filename"]
-        cand_hash = _compute_dhash_int(cand_path)
-        if cand_hash is None:
-            continue
-        dist = (target_hash ^ cand_hash).bit_count()
-        sim = round(1.0 - (dist / 64.0), 4)
-        if sim > best_sim:
-            best_sim = sim
-            best_id = rid
+        best_id = None
+        best_sim = 0.0
+        backfill_updates: list[tuple[str, str]] = []
+        for row in rows:
+            rid = row["receipt_id"]
+            if rid in excluded:
+                continue
+            raw_dhash = row["visual_dhash"]
+            cand_hash: int | None = None
+            if raw_dhash:
+                try:
+                    cand_hash = int(raw_dhash, 16)
+                except ValueError:
+                    cand_hash = None
+            if cand_hash is None:
+                cand_path = originals_dir / row["stored_filename"]
+                cand_hash = _compute_dhash_int(cand_path)
+                if cand_hash is not None:
+                    backfill_updates.append((f"{cand_hash:016x}", rid))
+            if cand_hash is None:
+                continue
+            dist = (target_hash ^ cand_hash).bit_count()
+            sim = round(1.0 - (dist / 64.0), 4)
+            if sim > best_sim:
+                best_sim = sim
+                best_id = rid
+
+        if backfill_updates:
+            connection.executemany(
+                "UPDATE receipts SET visual_dhash = ? WHERE receipt_id = ?",
+                backfill_updates,
+            )
+            connection.commit()
 
     if best_id and best_sim >= 0.88:
         return {
@@ -256,6 +276,41 @@ def check_visual_duplicate(
         "status": "CLEAR",
         "similarity": best_sim if best_id else 0.0,
         "matched_receipt_id": None,
+    }
+
+
+def detect_file_duplicates(
+    upload_data: dict,
+    user_id: str,
+    *,
+    exclude_receipt_id: str | None = None,
+    dismissed_ids: set[str] | None = None,
+) -> dict:
+    """Run exact-file and visual-similarity duplicate checks (independent of OCR/parsing)."""
+    eff_dismissed = (
+        dismissed_ids
+        if dismissed_ids is not None
+        else (
+            get_dismissed_match_ids(exclude_receipt_id, user_id)
+            if exclude_receipt_id
+            else set()
+        )
+    )
+    exact = check_exact_duplicate(
+        upload_data.get("sha256"),
+        user_id,
+        exclude_receipt_id=exclude_receipt_id,
+        dismissed_ids=eff_dismissed,
+    )
+    visual = check_visual_duplicate(
+        upload_data,
+        user_id,
+        exclude_receipt_id=exclude_receipt_id,
+        dismissed_ids=eff_dismissed,
+    )
+    return {
+        "exact_file": exact,
+        "visual_similarity": visual,
     }
 
 
@@ -273,8 +328,8 @@ def detect_duplicates(
         else set()
     )
 
-    exact = check_exact_duplicate(
-        upload_data.get("sha256"),
+    file_dups = detect_file_duplicates(
+        upload_data,
         user_id,
         exclude_receipt_id=exclude_receipt_id,
         dismissed_ids=dismissed_ids,
@@ -287,15 +342,8 @@ def detect_duplicates(
         dismissed_ids=dismissed_ids,
     )
 
-    visual = check_visual_duplicate(
-        upload_data,
-        user_id,
-        exclude_receipt_id=exclude_receipt_id,
-        dismissed_ids=dismissed_ids,
-    )
-
     return {
-        "exact_file": exact,
+        "exact_file": file_dups["exact_file"],
         "transaction": transaction,
-        "visual_similarity": visual,
+        "visual_similarity": file_dups["visual_similarity"],
     }
