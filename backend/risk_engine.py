@@ -39,16 +39,21 @@ def calculate_risk(
         score += 35
         reasons.append("Matching transaction details were found in an earlier receipt.")
 
-    # 3. Tampering indicators
+        # 3. Tampering indicators
     tampering_status = tampering_analysis.get("status")
 
-    indicators = tampering_analysis.get("indicators", [])
     suspicious_regions = tampering_analysis.get("suspicious_regions", [])
+    composite_score = tampering_analysis.get("composite_anomaly_score", 0)
+
+    try:
+        composite_score = float(composite_score)
+    except (TypeError, ValueError):
+        composite_score = 0
 
     if (
         tampering_status in {"REVIEW_REQUIRED", "REVIEW_RECOMMENDED"}
-        or indicators
-        or suspicious_regions
+        or bool(suspicious_regions)
+        or composite_score > 0
     ):
         score += 20
         reasons.append("Visual anomaly indicators require manual review.")
