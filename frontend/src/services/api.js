@@ -218,6 +218,15 @@ async function authorizedFetch(path, options = {}) {
       headers,
     });
   } catch (networkErr) {
+    if (networkErr?.name === 'AbortError') {
+      if (options._timedOutRef?.current) {
+        throw new ApiError(
+          'TIMEOUT',
+          'Receipt verification timed out. Please check your connection and try again.'
+        );
+      }
+      throw new ApiError('ABORTED', 'Receipt upload was cancelled.');
+    }
     console.error(`API request failed (network/no response): ${method} ${requestUrl} -> NETWORK_ERROR`, networkErr);
     throw new ApiError(
       'SERVICE_UNAVAILABLE',
@@ -264,43 +273,164 @@ async function requestJson(path, options = {}) {
   return payload;
 }
 
+function parseSseEventBlock(blockText) {
+  const lines = blockText.split(/\r?\n/);
+  let eventName = 'message';
+  const dataLines = [];
+  for (const line of lines) {
+    if (!line || line.startsWith(':')) continue;
+    if (line.startsWith('event:')) {
+      eventName = line.slice(6).trim();
+    } else if (line.startsWith('data:')) {
+      dataLines.push(line.slice(5).trimStart());
+    }
+  }
+  if (dataLines.length === 0) return null;
+  try {
+    return { event: eventName, data: JSON.parse(dataLines.join('\n')) };
+  } catch {
+    return null;
+  }
+}
+
 export async function analyzeReceipt(file, options = {}) {
   await validateReceiptFile(file);
 
-  const formData = new FormData();
-  formData.append('file', file);
+  const timeoutMs = Number(options.timeoutMs ?? 60000);
+  const controller = new AbortController();
+  const timedOutRef = { current: false };
+  const externalSignal = options.signal;
 
-  if (options.onStatusChange) options.onStatusChange('UPLOADED');
-
-  const path = '/api/receipts/analyze';
-  const requestUrl = `${API_BASE_URL}${path}`;
-  const response = await authorizedFetch(path, {
-    method: 'POST',
-    body: formData,
-  });
-
-  if (options.onStatusChange) options.onStatusChange('PROCESSING');
-
-  if (!response.ok) {
-    if (options.onStatusChange) options.onStatusChange('FAILED');
-    throw await parseErrorResponse(response, 'POST', requestUrl);
+  const handleExternalAbort = () => controller.abort();
+  if (externalSignal) {
+    if (externalSignal.aborted) {
+      throw new ApiError('ABORTED', 'Receipt upload was cancelled.');
+    }
+    externalSignal.addEventListener('abort', handleExternalAbort, { once: true });
   }
 
-  const payload = await response.json().catch(() => null);
-  if (payload?.status === 'FAILED') {
-    if (options.onStatusChange) options.onStatusChange('FAILED');
-    throw new ApiError(
-      'ANALYSIS_FAILED',
-      'We could not finish checking this receipt. Please try again with a clearer file.'
-    );
-  }
+  const timeoutId =
+    timeoutMs > 0
+      ? setTimeout(() => {
+          timedOutRef.current = true;
+          controller.abort();
+        }, timeoutMs)
+      : null;
 
-  if (payload?.receipt_id) {
-    receiptCache.set(payload.receipt_id, payload);
-  }
+  const emitStage = (stage, status, meta = {}) => {
+    options.onStage?.({ stage, status, meta });
+  };
 
-  if (options.onStatusChange) options.onStatusChange(payload?.status || 'COMPLETED');
-  return payload;
+  try {
+    const formData = new FormData();
+    formData.append('file', file);
+
+    emitStage('uploading', 'active');
+    options.onStatusChange?.('UPLOADED');
+
+    const streamPath = '/api/receipts/analyze/stream';
+    const streamUrl = `${API_BASE_URL}${streamPath}`;
+    let response = await authorizedFetch(streamPath, {
+      method: 'POST',
+      body: formData,
+      signal: controller.signal,
+      _timedOutRef: timedOutRef,
+    });
+
+    // Backwards-compatible fallback if streaming endpoint is not available
+    if (response.status === 404 || response.status === 405) {
+      const legacyPath = '/api/receipts/analyze';
+      const legacyUrl = `${API_BASE_URL}${legacyPath}`;
+      const legacyForm = new FormData();
+      legacyForm.append('file', file);
+      response = await authorizedFetch(legacyPath, {
+        method: 'POST',
+        body: legacyForm,
+        signal: controller.signal,
+        _timedOutRef: timedOutRef,
+      });
+      options.onStatusChange?.('PROCESSING');
+      if (!response.ok) {
+        options.onStatusChange?.('FAILED');
+        throw await parseErrorResponse(response, 'POST', legacyUrl);
+      }
+      const payload = await response.json().catch(() => null);
+      if (payload?.status === 'FAILED') {
+        options.onStatusChange?.('FAILED');
+        throw new ApiError(
+          'ANALYSIS_FAILED',
+          'We could not finish checking this receipt. Please try again with a clearer file.'
+        );
+      }
+      if (payload?.receipt_id) receiptCache.set(payload.receipt_id, payload);
+      options.onStatusChange?.(payload?.status || 'COMPLETED');
+      return payload;
+    }
+
+    if (!response.ok) {
+      options.onStatusChange?.('FAILED');
+      throw await parseErrorResponse(response, 'POST', streamUrl);
+    }
+
+    options.onStatusChange?.('PROCESSING');
+
+    // Read real-time Server-Sent Events from backend pipeline
+    if (response.body && typeof response.body.getReader === 'function') {
+      const reader = response.body.getReader();
+      const decoder = new TextDecoder();
+      let buffer = '';
+      let finalResult = null;
+
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+
+        let sepMatch;
+        while ((sepMatch = /\r?\n\r?\n/.exec(buffer)) !== null) {
+          const rawBlock = buffer.slice(0, sepMatch.index);
+          buffer = buffer.slice(sepMatch.index + sepMatch[0].length);
+          const evt = parseSseEventBlock(rawBlock);
+          if (!evt) continue;
+          if (evt.event === 'stage' && evt.data?.stage) {
+            emitStage(evt.data.stage, evt.data.status || 'done', evt.data.meta || {});
+          } else if (evt.event === 'result') {
+            finalResult = evt.data;
+          } else if (evt.event === 'error') {
+            options.onStatusChange?.('FAILED');
+            throw new ApiError(
+              'ANALYSIS_FAILED',
+              sanitizeErrorMessage(
+                evt.data?.detail,
+                'We could not finish checking this receipt. Please try again with a clearer file.'
+              )
+            );
+          }
+        }
+      }
+
+      if (!finalResult) {
+        options.onStatusChange?.('FAILED');
+        throw new ApiError(
+          'ANALYSIS_FAILED',
+          'The verification stream ended before returning a result. Please try again.'
+        );
+      }
+      if (finalResult?.receipt_id) {
+        receiptCache.set(finalResult.receipt_id, finalResult);
+      }
+      options.onStatusChange?.(finalResult?.status || 'COMPLETED');
+      return finalResult;
+    }
+
+    const fallbackJson = await response.json().catch(() => null);
+    if (fallbackJson?.receipt_id) receiptCache.set(fallbackJson.receipt_id, fallbackJson);
+    options.onStatusChange?.(fallbackJson?.status || 'COMPLETED');
+    return fallbackJson;
+  } finally {
+    if (timeoutId) clearTimeout(timeoutId);
+    if (externalSignal) externalSignal.removeEventListener('abort', handleExternalAbort);
+  }
 }
 
 function buildReceiptFilterParams({

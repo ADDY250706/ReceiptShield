@@ -149,7 +149,11 @@ export default function DashboardCharts({
         ) : (
           <div className="mt-5 h-[220px] w-full" aria-hidden="true">
             <ResponsiveContainer width="100%" height="100%">
-              <BarChart data={chartSeries} margin={{ top: 8, right: 8, left: -20, bottom: 0 }}>
+              <BarChart
+                accessibilityLayer={false}
+                data={chartSeries}
+                margin={{ top: 8, right: 8, left: -20, bottom: 0 }}
+              >
                 <CartesianGrid strokeDasharray="3 3" stroke={gridColor} vertical={false} />
                 <XAxis
                   dataKey="label"
@@ -217,7 +221,7 @@ export default function DashboardCharts({
           <div className="mt-4 flex flex-col sm:flex-row items-center gap-4">
             <div className="h-[190px] w-[190px] shrink-0 relative" aria-hidden="true">
               <ResponsiveContainer width="100%" height="100%">
-                <PieChart>
+                <PieChart accessibilityLayer={false}>
                   <Pie
                     data={decisionData.filter((d) => d.count > 0)}
                     dataKey="count"
@@ -226,6 +230,7 @@ export default function DashboardCharts({
                     outerRadius={82}
                     paddingAngle={2}
                     stroke="none"
+                    rootTabIndex={-1}
                   >
                     {decisionData
                       .filter((d) => d.count > 0)
