@@ -3,9 +3,22 @@ import {
   groupTotalsByCurrency,
   guessLikelyCurrency,
   normalizeCurrencyCode,
-} from './formatMoney';
+} from './formatMoney.js';
+import {
+  formatCalendarDateString,
+  formatCheckedTimestamp,
+  resolveReceiptDateDisplay,
+} from './formatDate.js';
 
-export { formatMoney, groupTotalsByCurrency, guessLikelyCurrency, normalizeCurrencyCode };
+export {
+  formatCalendarDateString,
+  formatCheckedTimestamp,
+  formatMoney,
+  groupTotalsByCurrency,
+  guessLikelyCurrency,
+  normalizeCurrencyCode,
+  resolveReceiptDateDisplay,
+};
 
 export function getFieldInfo(field) {
   if (field && typeof field === 'object' && 'status' in field) {
@@ -35,11 +48,7 @@ export function formatCurrency(value, currency = null, options = {}) {
 
 export function formatReceiptDate(dateStr) {
   if (!dateStr) return null;
-  const parsed = new Date(dateStr);
-  if (Number.isNaN(parsed.getTime())) return String(dateStr);
-  return parsed.toLocaleDateString('en-GB', {
-    day: '2-digit',
-    month: 'short',
-    year: 'numeric',
-  });
+  const info = resolveReceiptDateDisplay(dateStr);
+  if (info.status === 'valid') return info.label;
+  return String(dateStr).trim();
 }

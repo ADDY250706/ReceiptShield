@@ -3,26 +3,35 @@ import { Link } from 'react-router-dom';
 import {
   AlertTriangle,
   CheckCircle2,
+  CopyCheck,
   Download,
-  FileCheck2,
   Loader2,
   ShieldAlert,
 } from 'lucide-react';
 import AppShell from '../components/AppShell';
 import StatusPill from '../components/StatusPill';
+import DecisionStatusBadges from '../components/DecisionStatusBadges';
 import ErrorBanner from '../components/ErrorBanner';
 import DashboardCharts from '../components/DashboardCharts';
+import {
+  CheckedOnCell,
+  ReceiptDateCell,
+  ReceiptDates,
+  ReviewedByLine,
+} from '../components/ReceiptDates';
 import { downloadAuditReport, getDashboardStats, getReceipts } from '../services/api';
 import {
   formatMoney,
-  formatReceiptDate,
   getFieldInfo,
   groupTotalsByCurrency,
 } from '../utils/formatters';
-import { getRiskLevelBadge, getStatusLabel } from '../utils/statusMappings';
+import { extractReceiptDecision } from '../utils/statusMappings';
+import { normalizeDuplicateInfo } from '../utils/duplicateHelpers';
+import { useAuth } from '../context/AuthContext';
 import { useToast } from '../context/ToastContext';
 
 export default function ReportsPage() {
+  const { user } = useAuth();
   const { showToast } = useToast();
   const [stats, setStats] = useState(null);
   const [receipts, setReceipts] = useState([]);
@@ -31,6 +40,11 @@ export default function ReportsPage() {
   const [receiptsError, setReceiptsError] = useState(null);
   const [downloadingId, setDownloadingId] = useState(null);
 
+  const [dateField, setDateField] = useState('checked_at'); // 'checked_at' | 'receipt_date'
+  const [dateFrom, setDateFrom] = useState('');
+  const [dateTo, setDateTo] = useState('');
+  const [sortOrder, setSortOrder] = useState('checked_at'); // 'checked_at' | 'receipt_date'
+
   const loadReportsData = useCallback(async () => {
     setLoading(true);
     setStatsError(null);
@@ -38,7 +52,12 @@ export default function ReportsPage() {
 
     const [statsResult, receiptsResult] = await Promise.allSettled([
       getDashboardStats(),
-      getReceipts(),
+      getReceipts({
+        sort: sortOrder,
+        dateField,
+        from: dateFrom || undefined,
+        to: dateTo || undefined,
+      }),
     ]);
 
     if (statsResult.status === 'fulfilled') {
@@ -72,7 +91,7 @@ export default function ReportsPage() {
     }
 
     setLoading(false);
-  }, []);
+  }, [sortOrder, dateField, dateFrom, dateTo]);
 
   useEffect(() => {
     loadReportsData();
@@ -95,34 +114,42 @@ export default function ReportsPage() {
     }
   }
 
+  const pendingDup = Number(stats?.pending_duplicates ?? 0);
+  const confirmedDup = Number(stats?.rejected_as_duplicate ?? stats?.confirmed_duplicates ?? 0);
   const statCards = [
     {
-      label: 'Total receipts checked',
-      value: stats?.checked ?? 0,
-      icon: FileCheck2,
-      tileClass: 'bg-active-nav-bg text-active-nav-text',
-    },
-    {
-      label: getStatusLabel('LOW_RISK'),
-      value: stats?.low_risk ?? 0,
+      label: 'Passed',
+      value: stats?.passed ?? 0,
       icon: CheckCircle2,
       tileClass: 'bg-[var(--success-bg)] text-[var(--success-text)]',
     },
     {
-      label: getStatusLabel('REVIEW_REQUIRED'),
+      label: 'Needs review',
       value: stats?.needs_review ?? 0,
       icon: AlertTriangle,
       tileClass: 'bg-[var(--warning-bg)] text-[var(--warning-text)]',
     },
     {
-      label: getStatusLabel('HIGH_RISK'),
-      value: stats?.high_risk ?? 0,
+      label: 'Rejected',
+      value: stats?.rejected ?? 0,
       icon: ShieldAlert,
       tileClass: 'bg-[var(--danger-bg)] text-[var(--danger-text)]',
     },
+    {
+      label: 'Duplicates',
+      value: pendingDup + confirmedDup,
+      icon: CopyCheck,
+      tileClass: 'bg-[var(--warning-bg)] text-[var(--warning-text)]',
+    },
   ];
 
-  const currencySummary = groupTotalsByCurrency(receipts);
+  const currencySummary = groupTotalsByCurrency(
+    receipts.filter((r) => {
+      const dupInfo = normalizeDuplicateInfo(r);
+      const decInfo = extractReceiptDecision(r);
+      return !dupInfo.isConfirmedDuplicate && !decInfo.duplicateOf && decInfo.finalDecision !== 'rejected';
+    })
+  );
 
   return (
     <AppShell
@@ -189,6 +216,92 @@ export default function ReportsPage() {
           </>
         )}
 
+        {/* Date-range filters (Filter by: Checked date / Receipt date) */}
+        <section className="rs-card p-4 sm:p-5 flex flex-col lg:flex-row lg:items-center justify-between gap-4" aria-label="Report date filters">
+          <div className="flex items-center gap-2.5 flex-wrap">
+            <span className="text-[13px] font-semibold text-muted">Filter by:</span>
+            <div
+              role="group"
+              aria-label="Date field filter switch"
+              className="inline-flex rounded-[12px] bg-soft p-1 gap-1"
+            >
+              <button
+                type="button"
+                aria-pressed={dateField === 'checked_at'}
+                onClick={() => setDateField('checked_at')}
+                className={`rounded-[10px] px-3 py-1.5 text-[12px] font-semibold transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary ${
+                  dateField === 'checked_at' ? 'bg-card text-ink shadow-sm' : 'text-muted hover:text-ink'
+                }`}
+              >
+                Checked date
+              </button>
+              <button
+                type="button"
+                aria-pressed={dateField === 'receipt_date'}
+                onClick={() => setDateField('receipt_date')}
+                className={`rounded-[10px] px-3 py-1.5 text-[12px] font-semibold transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary ${
+                  dateField === 'receipt_date' ? 'bg-card text-ink shadow-sm' : 'text-muted hover:text-ink'
+                }`}
+              >
+                Receipt date
+              </button>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-3">
+            <div className="inline-flex items-center gap-2">
+              <label htmlFor="report-date-from" className="text-[12px] font-medium text-muted">
+                From
+              </label>
+              <input
+                id="report-date-from"
+                type="date"
+                value={dateFrom}
+                onChange={(e) => setDateFrom(e.target.value)}
+                className="rs-input !w-auto !py-1.5 !px-2.5 text-[13px]"
+              />
+            </div>
+            <div className="inline-flex items-center gap-2">
+              <label htmlFor="report-date-to" className="text-[12px] font-medium text-muted">
+                To
+              </label>
+              <input
+                id="report-date-to"
+                type="date"
+                value={dateTo}
+                onChange={(e) => setDateTo(e.target.value)}
+                className="rs-input !w-auto !py-1.5 !px-2.5 text-[13px]"
+              />
+            </div>
+            <div className="inline-flex items-center gap-2">
+              <label htmlFor="report-sort-select" className="text-[12px] font-medium text-muted">
+                Sort
+              </label>
+              <select
+                id="report-sort-select"
+                value={sortOrder}
+                onChange={(e) => setSortOrder(e.target.value)}
+                className="rs-input !w-auto !py-1.5 !px-2.5 text-[13px]"
+              >
+                <option value="checked_at">Checked on (newest)</option>
+                <option value="receipt_date">Receipt date (newest)</option>
+              </select>
+            </div>
+            {(dateFrom || dateTo) && (
+              <button
+                type="button"
+                onClick={() => {
+                  setDateFrom('');
+                  setDateTo('');
+                }}
+                className="rs-btn-secondary !py-1.5 !px-3 text-[12px]"
+              >
+                Clear
+              </button>
+            )}
+          </div>
+        </section>
+
         {/* Exportable audit reports */}
         <section className="rs-card overflow-hidden" aria-labelledby="audit-reports-heading">
           <div className="px-6 py-5 border-b border-line flex items-center justify-between gap-3 flex-wrap">
@@ -238,58 +351,73 @@ export default function ReportsPage() {
               role="region"
               aria-label="Downloadable audit reports"
             >
-              <table className="w-full min-w-[560px] border-collapse text-left">
+              <table className="w-full border-collapse text-left">
                 <thead>
                   <tr className="border-b border-line text-[12px] font-semibold uppercase tracking-[0.04em] text-muted">
-                    <th className="px-6 py-3.5">Merchant</th>
-                    <th className="px-6 py-3.5">Date</th>
-                    <th className="px-6 py-3.5">Amount</th>
-                    <th className="px-6 py-3.5">Status</th>
-                    <th className="px-6 py-3.5 text-right">Report</th>
+                    <th className="px-4 sm:px-6 py-3.5">Merchant</th>
+                    <th className="px-4 sm:px-6 py-3.5">Amount</th>
+                    <th className="px-4 sm:px-6 py-3.5 hidden md:table-cell">Receipt date</th>
+                    <th className="px-4 sm:px-6 py-3.5 hidden md:table-cell">Checked on</th>
+                    <th className="px-4 sm:px-6 py-3.5 text-right">Status</th>
+                    <th className="px-4 sm:px-6 py-3.5 text-right">Report</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-line text-[14px]">
                   {receipts.map((row) => {
                     const merchant =
                       row.merchant ?? getFieldInfo(row.receipt?.merchant).value ?? '';
-                    const date = row.date ?? getFieldInfo(row.receipt?.date).value ?? '';
                     const total = row.total ?? getFieldInfo(row.receipt?.total).value ?? null;
                     const rowCurrency =
                       row.currency ?? getFieldInfo(row.receipt?.currency).value ?? null;
                     const printedSymbol =
                       row.currency_symbol ?? row.receipt?.currency_symbol ?? null;
-                    const effectiveLevel =
-                      row.review_status === 'approved'
-                        ? 'LOW_RISK'
-                        : row.review_status === 'rejected'
-                        ? 'HIGH_RISK'
-                        : row.risk?.level;
-                    const badge = getRiskLevelBadge(effectiveLevel);
+                    const decInfo = extractReceiptDecision(row);
+                    const dupInfo = normalizeDuplicateInfo(row);
                     const isDownloading = downloadingId === row.receipt_id;
 
                     return (
                       <tr key={row.receipt_id} className="hover:bg-soft/40 transition-colors">
-                        <td className="px-6 py-4 font-semibold text-ink whitespace-nowrap">
+                        <td className="px-4 sm:px-6 py-4 font-semibold text-ink">
                           <Link
                             to={`/receipts/${row.receipt_id}`}
                             className="hover:text-primary dark:hover:text-active-nav-text"
                           >
                             {merchant || 'Not found'}
                           </Link>
+                          <ReceiptDates
+                            item={row}
+                            variant="stacked"
+                            className="mt-1.5 font-normal md:hidden"
+                          />
                         </td>
-                        <td className="px-6 py-4 text-muted whitespace-nowrap">
-                          {formatReceiptDate(date) || 'Not found'}
-                        </td>
-                        <td className="px-6 py-4 text-ink font-medium whitespace-nowrap">
+                        <td className="px-4 sm:px-6 py-4 text-ink font-medium whitespace-nowrap">
                           {formatMoney(total, rowCurrency, {
                             includeCode: Boolean(rowCurrency),
                             printedSymbol,
                           }) || 'Not found'}
                         </td>
-                        <td className="px-6 py-4 whitespace-nowrap">
-                          <StatusPill label={badge.label} tone={badge.tone} showIcon />
+                        <td className="px-4 sm:px-6 py-4 whitespace-nowrap hidden md:table-cell">
+                          <ReceiptDateCell item={row} />
                         </td>
-                        <td className="px-6 py-4 text-right whitespace-nowrap">
+                        <td className="px-4 sm:px-6 py-4 whitespace-nowrap hidden md:table-cell">
+                          <CheckedOnCell item={row} />
+                        </td>
+                        <td className="px-4 sm:px-6 py-4 text-right">
+                          <div className="inline-flex flex-col items-end gap-1">
+                            <div className="inline-flex items-center justify-end gap-1.5 flex-wrap">
+                              <DecisionStatusBadges decisionInfo={decInfo} currentUser={user} compact />
+                              {dupInfo.isUnresolved && (
+                                <StatusPill
+                                  label="Possible duplicate"
+                                  tone="amber"
+                                  showIcon
+                                />
+                              )}
+                            </div>
+                            <ReviewedByLine item={row} currentUser={user} className="text-right" />
+                          </div>
+                        </td>
+                        <td className="px-4 sm:px-6 py-4 text-right whitespace-nowrap">
                           <button
                             type="button"
                             disabled={Boolean(downloadingId)}

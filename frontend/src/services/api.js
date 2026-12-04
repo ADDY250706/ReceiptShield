@@ -108,72 +108,102 @@ async function getAuthHeaders() {
   };
 }
 
-function handleHttpError(status, payload) {
+function extractServerDetail(payload) {
+  const raw = payload?.detail;
+  if (typeof raw === 'string' && raw.trim()) {
+    return raw.trim();
+  }
+  if (Array.isArray(raw) && raw.length > 0) {
+    const joined = raw
+      .map((item) => (typeof item === 'string' ? item : item?.msg || ''))
+      .filter(Boolean)
+      .join('; ');
+    if (joined) return joined;
+  }
+  return null;
+}
+
+function handleHttpError(status, payload, requestInfo = {}) {
+  const detailText = extractServerDetail(payload);
+  const sanitizedDetail = detailText ? sanitizeErrorMessage(detailText, '') : '';
+
+  if (status >= 500) {
+    console.error(
+      `API 5xx response (${status}) for ${requestInfo.method || 'GET'} ${requestInfo.url || ''}:`,
+      requestInfo.rawBody ?? payload
+    );
+    return new ApiError(
+      'SERVER_ERROR',
+      'The server hit an error. Try again, or contact support.',
+      status
+    );
+  }
+
   if (status === 401) {
     if (unauthorizedHandler) {
       unauthorizedHandler();
     }
-    return new ApiError('UNAUTHORIZED', 'Your session has expired. Please log in again.', status);
+    return new ApiError(
+      'UNAUTHORIZED',
+      sanitizedDetail || 'Your session has expired. Please log in again.',
+      status
+    );
   }
   if (status === 415) {
     return new ApiError(
       'UNSUPPORTED_TYPE',
-      'Unsupported file type. Please upload a JPG, PNG, or PDF receipt.',
+      sanitizedDetail || 'Unsupported file type. Please upload a JPG, PNG, or PDF receipt.',
       status
     );
   }
   if (status === 413) {
     return new ApiError(
       'FILE_TOO_LARGE',
-      `File is too large. Maximum supported size is ${MAX_FILE_MB} MB.`,
+      sanitizedDetail || `File is too large. Maximum supported size is ${MAX_FILE_MB} MB.`,
       status
     );
   }
   if (status === 400 || status === 422) {
     return new ApiError(
-      'EMPTY_OR_CORRUPTED',
-      sanitizeErrorMessage(
-        payload?.detail,
-        'We could not read this file. It may be empty or corrupted.'
-      ),
+      'VALIDATION_ERROR',
+      sanitizedDetail || 'We could not read this file. It may be empty or corrupted.',
       status
     );
   }
   if (status === 404) {
-    return new ApiError('NOT_FOUND', 'We could not find that resource.', status);
+    return new ApiError('NOT_FOUND', sanitizedDetail || 'We could not find that resource.', status);
   }
   if (status === 403) {
     return new ApiError(
       'FORBIDDEN',
-      'You do not have permission to perform this action.',
+      sanitizedDetail || 'You do not have permission to perform this action.',
+      status
+    );
+  }
+  if (status === 409) {
+    return new ApiError(
+      'CONFLICT',
+      sanitizedDetail || 'Resolve the duplicate before approving this receipt.',
       status
     );
   }
   if (status === 429) {
     return new ApiError(
       'RATE_LIMITED',
-      'Too many requests. Please wait a moment and try again.',
-      status
-    );
-  }
-  if (status === 502 || status === 503 || status === 504) {
-    return new ApiError(
-      'SERVICE_UNAVAILABLE',
-      'Verification service is temporarily unavailable. Please try again shortly.',
+      sanitizedDetail || 'Too many requests. Please wait a moment and try again.',
       status
     );
   }
   return new ApiError(
-    'ANALYSIS_FAILED',
-    sanitizeErrorMessage(
-      payload?.detail,
-      'We could not complete your request right now. Please try again.'
-    ),
+    'REQUEST_FAILED',
+    sanitizedDetail || 'We could not complete your request right now. Please try again.',
     status
   );
 }
 
 async function authorizedFetch(path, options = {}) {
+  const method = (options.method || 'GET').toUpperCase();
+  const requestUrl = `${API_BASE_URL}${path}`;
   const authHeaders = await getAuthHeaders();
   const headers = {
     ...authHeaders,
@@ -182,18 +212,56 @@ async function authorizedFetch(path, options = {}) {
 
   let response;
   try {
-    response = await fetch(`${API_BASE_URL}${path}`, {
+    response = await fetch(requestUrl, {
       ...options,
+      method,
       headers,
     });
-  } catch {
+  } catch (networkErr) {
+    console.error(`API request failed (network/no response): ${method} ${requestUrl} -> NETWORK_ERROR`, networkErr);
     throw new ApiError(
       'SERVICE_UNAVAILABLE',
-      'Service unavailable. Unable to reach the verification server.'
+      "Can't reach the server. Check that the backend is running and try again."
     );
   }
 
+  if (!response.ok) {
+    console.error(`API request failed: ${method} ${requestUrl} -> ${response.status}`);
+  }
+
   return response;
+}
+
+async function parseErrorResponse(response, method, requestUrl) {
+  let rawBody = '';
+  let payload = null;
+  try {
+    rawBody = await response.clone().text();
+    payload = rawBody ? JSON.parse(rawBody) : null;
+  } catch {
+    payload = null;
+  }
+  const err = handleHttpError(response.status, payload, {
+    method,
+    url: response.url || requestUrl,
+    rawBody,
+  });
+  err.url = response.url || requestUrl;
+  return err;
+}
+
+async function requestJson(path, options = {}) {
+  const method = (options.method || 'GET').toUpperCase();
+  const requestUrl = `${API_BASE_URL}${path}`;
+  const response = await authorizedFetch(path, { ...options, method });
+  if (!response.ok) {
+    throw await parseErrorResponse(response, method, requestUrl);
+  }
+  const payload = await response.json().catch(() => null);
+  if (payload?.receipt_id) {
+    receiptCache.set(payload.receipt_id, payload);
+  }
+  return payload;
 }
 
 export async function analyzeReceipt(file, options = {}) {
@@ -204,19 +272,21 @@ export async function analyzeReceipt(file, options = {}) {
 
   if (options.onStatusChange) options.onStatusChange('UPLOADED');
 
-  const response = await authorizedFetch('/api/receipts/analyze', {
+  const path = '/api/receipts/analyze';
+  const requestUrl = `${API_BASE_URL}${path}`;
+  const response = await authorizedFetch(path, {
     method: 'POST',
     body: formData,
   });
 
   if (options.onStatusChange) options.onStatusChange('PROCESSING');
 
-  const payload = await response.json().catch(() => null);
   if (!response.ok) {
     if (options.onStatusChange) options.onStatusChange('FAILED');
-    throw handleHttpError(response.status, payload);
+    throw await parseErrorResponse(response, 'POST', requestUrl);
   }
 
+  const payload = await response.json().catch(() => null);
   if (payload?.status === 'FAILED') {
     if (options.onStatusChange) options.onStatusChange('FAILED');
     throw new ApiError(
@@ -233,36 +303,227 @@ export async function analyzeReceipt(file, options = {}) {
   return payload;
 }
 
-export async function getReceipts() {
-  const response = await authorizedFetch('/api/receipts', { method: 'GET' });
-  const payload = await response.json().catch(() => null);
-  if (!response.ok) {
-    throw handleHttpError(response.status, payload);
+function buildReceiptFilterParams({
+  status,
+  q,
+  receiptDateFrom,
+  receiptDateTo,
+  checkedFrom,
+  checkedTo,
+  currency,
+  amountMin,
+  amountMax,
+  decisionSource,
+  reviewer,
+  flagReason,
+  sort,
+  dateField,
+  from,
+  to,
+  page,
+  pageSize,
+  ids,
+} = {}) {
+  const params = new URLSearchParams();
+  if (status && status !== 'all' && status !== 'ALL') params.set('status', status);
+  if (q && q.trim()) params.set('q', q.trim());
+  if (receiptDateFrom) params.set('receipt_date_from', receiptDateFrom);
+  if (receiptDateTo) params.set('receipt_date_to', receiptDateTo);
+  if (checkedFrom) params.set('checked_from', checkedFrom);
+  if (checkedTo) params.set('checked_to', checkedTo);
+  if (currency) params.set('currency', currency);
+  if (amountMin !== '' && amountMin !== undefined && amountMin !== null) {
+    params.set('amount_min', String(amountMin));
   }
-  return Array.isArray(payload) ? payload : payload?.receipts || [];
+  if (amountMax !== '' && amountMax !== undefined && amountMax !== null) {
+    params.set('amount_max', String(amountMax));
+  }
+  if (decisionSource) params.set('decision_source', decisionSource);
+  if (reviewer && reviewer.trim()) params.set('reviewer', reviewer.trim());
+  if (flagReason) params.set('flag_reason', flagReason);
+  if (sort) params.set('sort', sort);
+  if (dateField) params.set('date_field', dateField);
+  if (from) params.set('from', from);
+  if (to) params.set('to', to);
+  if (page !== undefined && page !== null) params.set('page', String(page));
+  if (pageSize !== undefined && pageSize !== null) params.set('page_size', String(pageSize));
+  if (Array.isArray(ids) && ids.length > 0) params.set('ids', ids.join(','));
+  return params;
+}
+
+export async function getReceipts(filters = {}) {
+  const params = buildReceiptFilterParams(filters);
+  const qs = params.toString();
+  const path = qs ? `/api/receipts?${qs}` : '/api/receipts';
+  const payload = await requestJson(path, { method: 'GET' });
+  return Array.isArray(payload) ? payload : payload?.items || payload?.receipts || [];
+}
+
+export async function getReceiptsPage(filters = {}) {
+  const params = buildReceiptFilterParams({
+    page: filters.page || 1,
+    pageSize: filters.pageSize || 15,
+    ...filters,
+  });
+  const path = `/api/receipts?${params.toString()}`;
+  const payload = await requestJson(path, { method: 'GET' });
+  if (Array.isArray(payload)) {
+    return {
+      items: payload,
+      total: payload.length,
+      page: filters.page || 1,
+      page_size: filters.pageSize || 15,
+      counts: null,
+      facets: null,
+    };
+  }
+  return {
+    items: Array.isArray(payload?.items) ? payload.items : [],
+    total: Number(payload?.total ?? 0),
+    page: Number(payload?.page ?? filters.page ?? 1),
+    page_size: Number(payload?.page_size ?? filters.pageSize ?? 15),
+    counts: payload?.counts || null,
+    facets: payload?.facets || null,
+  };
 }
 
 export async function getReceipt(id) {
-  const response = await authorizedFetch(`/api/receipts/${encodeURIComponent(id)}`, {
-    method: 'GET',
-  });
-  const payload = await response.json().catch(() => null);
-  if (!response.ok) {
-    throw handleHttpError(response.status, payload);
-  }
-  if (payload?.receipt_id) {
-    receiptCache.set(payload.receipt_id, payload);
-  }
-  return payload;
+  return requestJson(`/api/receipts/${encodeURIComponent(id)}`, { method: 'GET' });
 }
 
 export async function getDashboardStats() {
-  const response = await authorizedFetch('/api/dashboard/stats', { method: 'GET' });
-  const payload = await response.json().catch(() => null);
-  if (!response.ok) {
-    throw handleHttpError(response.status, payload);
+  return requestJson('/api/dashboard/stats', { method: 'GET' });
+}
+
+export async function getPeriodStats({ from, to, compare = true } = {}) {
+  const params = new URLSearchParams();
+  if (from) params.set('from', from);
+  if (to) params.set('to', to);
+  params.set('compare', compare ? 'true' : 'false');
+  return requestJson(`/api/stats?${params.toString()}`, { method: 'GET' });
+}
+
+export async function getStatsTimeseries({ from, to, bucket = 'day', groupBy = 'decision' } = {}) {
+  const params = new URLSearchParams();
+  if (from) params.set('from', from);
+  if (to) params.set('to', to);
+  if (bucket) params.set('bucket', bucket);
+  if (groupBy) params.set('group_by', groupBy);
+  return requestJson(`/api/stats/timeseries?${params.toString()}`, { method: 'GET' });
+}
+
+export async function getStatsFlagReasons({ from, to } = {}) {
+  const params = new URLSearchParams();
+  if (from) params.set('from', from);
+  if (to) params.set('to', to);
+  const qs = params.toString();
+  return requestJson(qs ? `/api/stats/flag-reasons?${qs}` : '/api/stats/flag-reasons', {
+    method: 'GET',
+  });
+}
+
+function triggerCsvDownload(csvText, filename = 'receiptshield-receipts-export.csv') {
+  const blob = new Blob([csvText], { type: 'text/csv;charset=utf-8;' });
+  const objectUrl = URL.createObjectURL(blob);
+  try {
+    const link = document.createElement('a');
+    link.href = objectUrl;
+    link.download = filename;
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+  } finally {
+    URL.revokeObjectURL(objectUrl);
   }
-  return payload;
+}
+
+function escapeCsvCell(val) {
+  const raw = val === null || val === undefined ? '' : String(val);
+  const safe = /^[=+@\t\r]/.test(raw) ? `'${raw}` : raw;
+  return /[",\n\r]/.test(safe) ? `"${safe.replace(/"/g, '""')}"` : safe;
+}
+
+export async function exportReceiptsCsv(filters = {}, loadedRowsFallback = []) {
+  const params = buildReceiptFilterParams({
+    ...filters,
+    page: undefined,
+    pageSize: undefined,
+  });
+  const qs = params.toString();
+  const path = qs ? `/api/receipts/export?${qs}` : '/api/receipts/export';
+  const requestUrl = `${API_BASE_URL}${path}`;
+
+  try {
+    const response = await authorizedFetch(path, { method: 'GET' });
+    if (response.status === 404 || response.status === 405) {
+      throw new ApiError('ENDPOINT_NOT_AVAILABLE', 'Export endpoint unavailable.', response.status);
+    }
+    if (!response.ok) {
+      throw await parseErrorResponse(response, 'GET', requestUrl);
+    }
+    const blob = await response.blob();
+    const objectUrl = URL.createObjectURL(blob);
+    try {
+      const link = document.createElement('a');
+      link.href = objectUrl;
+      link.download = 'receiptshield-receipts-export.csv';
+      document.body.appendChild(link);
+      link.click();
+      document.body.removeChild(link);
+    } finally {
+      URL.revokeObjectURL(objectUrl);
+    }
+    return { fallbackUsed: false, count: null };
+  } catch (err) {
+    if (err?.code === 'ENDPOINT_NOT_AVAILABLE' && Array.isArray(loadedRowsFallback)) {
+      const headers = [
+        'receipt_id',
+        'merchant',
+        'invoice_number',
+        'receipt_date',
+        'checked_at',
+        'currency',
+        'amount',
+        'final_decision',
+        'decision_source',
+        'risk_score',
+      ];
+      const lines = [
+        headers.join(','),
+        ...loadedRowsFallback.map((row) =>
+          [
+            row.receipt_id,
+            row.merchant,
+            row.invoice_number,
+            row.receiptDateIso || row.raw?.raw_receipt_date || '',
+            row.checkedTs || '',
+            row.currency || 'UNCONFIRMED',
+            row.total ?? '',
+            row.decisionInfo?.finalDecision || row.raw?.final_decision || '',
+            row.decisionInfo?.decisionSource || row.raw?.decision_source || '',
+            row.risk?.score ?? 0,
+          ]
+            .map(escapeCsvCell)
+            .join(',')
+        ),
+      ];
+      triggerCsvDownload(lines.join('\n'), 'receiptshield-loaded-rows.csv');
+      return { fallbackUsed: true, count: loadedRowsFallback.length };
+    }
+    throw err;
+  }
+}
+
+export async function bulkDecideReceipts({ ids, decision, note = '' }) {
+  const bodyPayload = { ids, decision };
+  if (typeof note === 'string' && note.trim()) {
+    bodyPayload.note = note.trim();
+  }
+  return requestJson('/api/receipts/bulk-decision', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(bodyPayload),
+  });
 }
 
 export function getReportUrl(id) {
@@ -276,14 +537,12 @@ export function getReceiptFileUrl(id, pageNumber = 1) {
 
 export async function fetchReceiptFileBlobUrl(id, pageNumber = 1) {
   const query = pageNumber > 1 ? `?page=${encodeURIComponent(pageNumber)}` : '';
-  const response = await authorizedFetch(
-    `/api/receipts/${encodeURIComponent(id)}/file${query}`,
-    { method: 'GET' }
-  );
+  const path = `/api/receipts/${encodeURIComponent(id)}/file${query}`;
+  const requestUrl = `${API_BASE_URL}${path}`;
+  const response = await authorizedFetch(path, { method: 'GET' });
 
   if (!response.ok) {
-    const payload = await response.json().catch(() => null);
-    throw handleHttpError(response.status, payload);
+    throw await parseErrorResponse(response, 'GET', requestUrl);
   }
 
   const blob = await response.blob();
@@ -295,20 +554,12 @@ export async function fetchReceiptFileBlobUrl(id, pageNumber = 1) {
 }
 
 export async function downloadAuditReport(id) {
-  const response = await authorizedFetch(
-    `/api/receipts/${encodeURIComponent(id)}/report`,
-    { method: 'GET' }
-  );
+  const path = `/api/receipts/${encodeURIComponent(id)}/report`;
+  const requestUrl = `${API_BASE_URL}${path}`;
+  const response = await authorizedFetch(path, { method: 'GET' });
 
   if (!response.ok) {
-    if (response.status === 401 && unauthorizedHandler) {
-      unauthorizedHandler();
-      throw new ApiError('UNAUTHORIZED', 'Your session has expired. Please log in again.');
-    }
-    throw new ApiError(
-      'REPORT_FAILED',
-      'Could not generate the audit report right now. Please try again.'
-    );
+    throw await parseErrorResponse(response, 'GET', requestUrl);
   }
 
   const blob = await response.blob();
@@ -326,71 +577,82 @@ export async function downloadAuditReport(id) {
 }
 
 export async function getUserProfile() {
-  const response = await authorizedFetch('/api/profile', { method: 'GET' });
-  const payload = await response.json().catch(() => null);
-  if (!response.ok) {
-    throw handleHttpError(response.status, payload);
-  }
-  return payload;
+  return requestJson('/api/profile', { method: 'GET' });
 }
 
 export async function updateUserProfile(profileData) {
-  const response = await authorizedFetch('/api/profile', {
+  return requestJson('/api/profile', {
     method: 'PUT',
-    headers: {
-      'Content-Type': 'application/json',
-    },
+    headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(profileData),
   });
-  const payload = await response.json().catch(() => null);
-  if (!response.ok) {
-    throw handleHttpError(response.status, payload);
-  }
-  return payload;
 }
 
 export async function reviewReceipt(receiptId, decision, note = '') {
-  const response = await authorizedFetch(
-    `/api/receipts/${encodeURIComponent(receiptId)}/review`,
-    {
-      method: 'PATCH',
-      headers: {
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify({
-        decision,
-        note: typeof note === 'string' && note.trim() ? note.trim() : null,
-      }),
-    }
-  );
-  const payload = await response.json().catch(() => null);
-  if (!response.ok) {
-    throw handleHttpError(response.status, payload);
-  }
-  if (payload?.receipt_id) {
-    receiptCache.set(payload.receipt_id, payload);
-  }
-  return payload;
+  return requestJson(`/api/receipts/${encodeURIComponent(receiptId)}/review`, {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      decision,
+      note: typeof note === 'string' && note.trim() ? note.trim() : null,
+    }),
+  });
 }
 
 export async function confirmReceiptCurrency(receiptId, currency) {
-  const path = `/api/receipts/${encodeURIComponent(receiptId)}/currency`;
-  const requestUrl = `${API_BASE_URL}${path}`;
-  const response = await authorizedFetch(path, {
+  return requestJson(`/api/receipts/${encodeURIComponent(receiptId)}/currency`, {
     method: 'PATCH',
-    headers: {
-      'Content-Type': 'application/json',
-    },
+    headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ currency }),
   });
-  const payload = await response.json().catch(() => null);
-  if (!response.ok) {
-    const err = handleHttpError(response.status, payload);
-    err.url = response.url || requestUrl;
-    throw err;
+}
+
+async function postDuplicateAction(path, bodyObj = null) {
+  return requestJson(path, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    ...(bodyObj ? { body: JSON.stringify(bodyObj) } : {}),
+  });
+}
+
+export async function submitDuplicateDecision(
+  receiptId,
+  { decision, original_id = null, note = '' }
+) {
+  const bodyPayload = { decision };
+  if (original_id) bodyPayload.original_id = original_id;
+  if (typeof note === 'string' && note.trim()) bodyPayload.note = note.trim();
+  return postDuplicateAction(
+    `/api/receipts/${encodeURIComponent(receiptId)}/duplicate-decision`,
+    bodyPayload
+  );
+}
+
+export async function undoDuplicateDecision(receiptId) {
+  return postDuplicateAction(
+    `/api/receipts/${encodeURIComponent(receiptId)}/duplicate-decision/undo`
+  );
+}
+
+export async function submitReceiptDecision(receiptId, { decision, note = '' }) {
+  const bodyPayload = { decision };
+  if (typeof note === 'string' && note.trim()) {
+    bodyPayload.note = note.trim();
   }
-  if (payload?.receipt_id) {
-    receiptCache.set(payload.receipt_id, payload);
-  }
-  return payload;
+  return postDuplicateAction(
+    `/api/receipts/${encodeURIComponent(receiptId)}/decision`,
+    bodyPayload
+  );
+}
+
+export async function undoReceiptDecision(receiptId) {
+  return postDuplicateAction(
+    `/api/receipts/${encodeURIComponent(receiptId)}/decision/undo`
+  );
+}
+
+export async function payoutReceipt(receiptId) {
+  return postDuplicateAction(
+    `/api/receipts/${encodeURIComponent(receiptId)}/payout`
+  );
 }

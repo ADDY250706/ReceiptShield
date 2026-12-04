@@ -5,6 +5,7 @@ import LoginPage from './pages/LoginPage';
 import UploadPage from './pages/UploadPage';
 import ResultPage from './pages/ResultPage';
 import DashboardPage from './pages/DashboardPage';
+import ReceiptsPage from './pages/ReceiptsPage';
 import FlaggedPage from './pages/FlaggedPage';
 import ReportsPage from './pages/ReportsPage';
 import SettingsPage from './pages/SettingsPage';
@@ -22,7 +23,7 @@ export default function App() {
         path="/dashboard"
         element={
           <ProtectedRoute>
-            <DashboardPage view="dashboard" />
+            <DashboardPage />
           </ProtectedRoute>
         }
       />
@@ -38,7 +39,7 @@ export default function App() {
         path="/receipts"
         element={
           <ProtectedRoute>
-            <DashboardPage view="receipts" />
+            <ReceiptsPage />
           </ProtectedRoute>
         }
       />
