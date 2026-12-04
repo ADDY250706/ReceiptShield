@@ -1,0 +1,56 @@
+"""Central configuration for verification, risk scoring, and automatic decision workflow."""
+
+import os
+
+
+def _env_bool(name: str, default: bool = False) -> bool:
+    raw = os.getenv(name)
+    if raw is None:
+        return default
+    return raw.strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _env_float(name: str, default: float) -> float:
+    raw = os.getenv(name)
+    if raw is None:
+        return default
+    try:
+        return float(raw.strip())
+    except ValueError:
+        return default
+
+
+def _env_int(name: str, default: int) -> int:
+    raw = os.getenv(name)
+    if raw is None:
+        return default
+    try:
+        return int(raw.strip())
+    except ValueError:
+        return default
+
+
+RULES_VERSION: str = os.getenv("DECISION_RULES_VERSION", "2026.12.1")
+SHADOW_MODE: bool = _env_bool("SHADOW_MODE", False)
+SPOT_CHECK_PERCENT: float = max(0.0, min(100.0, _env_float("SPOT_CHECK_PERCENT", 5.0)))
+
+RISK_HIGH_THRESHOLD: int = _env_int("RISK_HIGH_THRESHOLD", 60)
+RISK_REVIEW_THRESHOLD: int = _env_int("RISK_REVIEW_THRESHOLD", 25)
+TAMPERING_COMPOSITE_THRESHOLD: float = _env_float("TAMPERING_COMPOSITE_THRESHOLD", 0.25)
+REQUIRED_FIELD_CONFIDENCE_THRESHOLD: float = _env_float(
+    "REQUIRED_FIELD_CONFIDENCE_THRESHOLD", 0.75
+)
+
+RISK_POINTS: dict[str, int] = {
+    "arithmetic_mismatch": _env_int("RISK_PTS_ARITHMETIC_MISMATCH", 35),
+    "line_items_mismatch": _env_int("RISK_PTS_LINE_ITEMS_MISMATCH", 20),
+    "exact_duplicate": _env_int("RISK_PTS_EXACT_DUPLICATE", 40),
+    "transaction_duplicate": _env_int("RISK_PTS_TRANSACTION_DUPLICATE", 35),
+    "visual_anomaly": _env_int("RISK_PTS_VISUAL_ANOMALY", 20),
+    "missing_required_fields": _env_int("RISK_PTS_MISSING_REQUIRED_FIELDS", 10),
+    "invalid_date": _env_int("RISK_PTS_INVALID_DATE", 10),
+    "partial_date": _env_int("RISK_PTS_PARTIAL_DATE", 0),
+    "low_confidence": _env_int("RISK_PTS_LOW_CONFIDENCE", 5),
+}
+
+REQUIRED_DECISION_FIELDS: tuple[str, ...] = ("merchant", "date", "total", "currency")

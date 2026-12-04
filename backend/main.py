@@ -1,15 +1,48 @@
 from contextlib import asynccontextmanager
+import copy
+import csv
+from datetime import datetime, timezone
+import io
+import json
 from pathlib import Path
 
-from fastapi.responses import FileResponse, Response
+import traceback
+from typing import Literal
 
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
+from starlette.exceptions import HTTPException as StarletteHTTPException
+
+from backend import config
+from backend.currency import PREFERRED_SYMBOLS, validate_currency_code
 from backend.database import (
     initialize_db,
     create_receipt,
     update_receipt_result,
+    update_receipt_review,
+    update_receipt_manual_decision,
+    undo_receipt_manual_decision,
+    update_receipt_duplicate_decision,
+    clear_receipt_duplicate_decision,
+    update_receipt_currency_and_result,
+    mark_receipt_paid_out,
     list_receipts,
+    query_receipts,
     get_receipt,
+    get_receipt_by_id,
     get_dashboard_stats,
+    get_period_stats,
+    get_stats_timeseries,
+    get_stats_flag_reasons,
+    _extract_item_flag_reasons,
+)
+from backend.decision_engine import evaluate_system_decision
+from backend.models import (
+    BulkDecisionRequest,
+    CurrencyConfirmRequest,
+    DuplicateDecisionRequest,
+    ManualDecisionRequest,
+    ReviewDecisionRequest,
 )
 from backend.report_generator import generate_audit_report
 
@@ -20,6 +53,7 @@ from fastapi import (
     Depends,
     File,
     HTTPException,
+    Query,
     UploadFile,
 )
 from fastapi.middleware.cors import CORSMiddleware
@@ -35,6 +69,87 @@ from backend.normalizer import normalize_ai_result
 from backend.verification import verify_receipt
 from backend.duplicate_detector import detect_duplicates
 from backend.risk_engine import calculate_risk
+
+
+def _serialize_receipt_response(record: dict) -> dict:
+    hydrated = record["result"] or {}
+    return {
+        **hydrated,
+        "receipt_id": record["receipt_id"],
+        "created_at": record["created_at"],
+        "date": hydrated.get("raw_receipt_date") or record.get("receipt_date"),
+        "receipt_date": hydrated.get("receipt_date"),
+        "receipt_date_valid": bool(hydrated.get("receipt_date_valid")),
+        "raw_receipt_date": hydrated.get("raw_receipt_date"),
+        "checked_at": hydrated.get("checked_at"),
+        "review_status": record.get("review_status"),
+        "reviewed_by": hydrated.get("reviewed_by", record.get("reviewed_by")),
+        "reviewed_at": hydrated.get("reviewed_at", record.get("reviewed_at")),
+        "review_note": record.get("review_note"),
+        "duplicate_of": hydrated.get("duplicate_of", record.get("duplicate_of")),
+        "duplicate_decision": record.get("duplicate_decision"),
+        "system_decision": hydrated.get("system_decision"),
+        "final_decision": hydrated.get("final_decision"),
+        "decision_source": hydrated.get("decision_source"),
+        "decision_reasons": hydrated.get("decision_reasons") or [],
+        "decided_by": hydrated.get("decided_by"),
+        "decided_at": hydrated.get("decided_at"),
+        "rules_version": hydrated.get("rules_version"),
+        "spot_check": bool(hydrated.get("spot_check")),
+        "shadow_mode": bool(hydrated.get("shadow_mode", config.SHADOW_MODE)),
+        "payout_status": hydrated.get("payout_status"),
+        "paid_by": hydrated.get("paid_by"),
+        "paid_at": hydrated.get("paid_at"),
+    }
+
+
+def _snapshot_from_record(record: dict) -> dict:
+    hydrated = record.get("result") or {}
+    return {
+        "final_decision": hydrated.get("final_decision") or record.get("final_decision"),
+        "decision_source": hydrated.get("decision_source") or record.get("decision_source") or "system",
+        "decided_by": hydrated.get("decided_by") or record.get("decided_by") or "system",
+        "decided_at": hydrated.get("decided_at") or record.get("decided_at") or record.get("created_at"),
+        "decision_note": record.get("decision_note") or record.get("review_note"),
+        "spot_check": bool(hydrated.get("spot_check") or record.get("spot_check")),
+        "review_status": record.get("review_status"),
+        "reviewed_by": record.get("reviewed_by"),
+        "reviewed_at": record.get("reviewed_at"),
+        "review_note": record.get("review_note"),
+        "duplicate_of": record.get("duplicate_of"),
+        "duplicate_decision": record.get("duplicate_decision"),
+        "duplicate_status": record.get("duplicate_status"),
+    }
+
+
+def _collect_current_matched_ids(record: dict) -> list[str]:
+    result = record.get("result") or {}
+    rec_dup = (result.get("receipt") or {}).get("duplicate") or {}
+    ver_dup = (result.get("verification") or {}).get("duplicate") or {}
+    ids: list[str] = []
+    for m in rec_dup.get("matches") or []:
+        mid = m.get("matched_receipt_id") if isinstance(m, dict) else None
+        if mid and mid not in ids:
+            ids.append(mid)
+    for key in ("exact_file", "transaction", "visual_similarity"):
+        entry = ver_dup.get(key)
+        if isinstance(entry, dict) and entry.get("status") in {"MATCH", "POTENTIAL_MATCH"}:
+            mid = entry.get("matched_receipt_id")
+            if mid and mid not in ids:
+                ids.append(mid)
+    return ids
+
+
+def _get_owned_receipt_or_raise(receipt_id: str, user: dict) -> dict:
+    record = get_receipt_by_id(receipt_id)
+    if record is None or record["result"] is None:
+        raise HTTPException(status_code=404, detail="Receipt not found.")
+    if record.get("user_id") != user["uid"]:
+        raise HTTPException(
+            status_code=403,
+            detail="You do not have permission to access this receipt.",
+        )
+    return record
 
 
 @asynccontextmanager
@@ -57,9 +172,41 @@ app.add_middleware(
         "http://127.0.0.1:5173",
     ],
     allow_credentials=False,
-    allow_methods=["GET", "POST", "OPTIONS"],
+    allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
     allow_headers=["Authorization", "Content-Type"],
 )
+
+
+@app.exception_handler(StarletteHTTPException)
+async def http_exception_handler(request, exc: StarletteHTTPException):
+    detail = exc.detail if isinstance(exc.detail, str) else str(exc.detail)
+    return JSONResponse(
+        status_code=exc.status_code,
+        content={"detail": detail},
+        headers=getattr(exc, "headers", None),
+    )
+
+
+@app.exception_handler(RequestValidationError)
+async def validation_exception_handler(request, exc: RequestValidationError):
+    errors = exc.errors()
+    messages = []
+    for err in errors:
+        msg = err.get("msg") or "Invalid request."
+        loc = [str(part) for part in (err.get("loc") or []) if part != "body"]
+        messages.append(f"{'.'.join(loc)}: {msg}" if loc else str(msg))
+    detail = "; ".join(messages) if messages else "Invalid request payload."
+    return JSONResponse(status_code=422, content={"detail": detail})
+
+
+@app.exception_handler(Exception)
+async def unhandled_exception_handler(request, exc: Exception):
+    print(f"Unhandled exception on {request.method} {request.url.path}: {type(exc).__name__}: {exc}")
+    traceback.print_exc()
+    return JSONResponse(
+        status_code=500,
+        content={"detail": "Internal server error."},
+    )
 
 
 @app.get("/health")
@@ -135,10 +282,20 @@ async def analyze_uploaded_receipt(
                 "width": int(image_width),
                 "height": int(image_height),
             })
+        # 7. Evaluate server-side automatic decision workflow.
+        decision_info = evaluate_system_decision(
+            verification=verification,
+            duplicates=duplicates,
+            tampering_analysis=normalized["tampering_analysis"],
+            receipt=receipt,
+            risk=risk,
+        )
+        checked_at = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
         result = {
             "receipt_id": upload_data["receipt_id"],
             "status": "COMPLETED",
+            "checked_at": checked_at,
             "receipt": receipt,
             # The current AI output doesn't provide raw OCR text or page data.
             # Raw OCR text is unavailable, but original image dimensions are preserved.
@@ -149,6 +306,7 @@ async def analyze_uploaded_receipt(
             "recommendation": risk.get("recommendation", ""),
             "parser_metadata": normalized["parser_metadata"],
             "source_metadata": normalized["source_metadata"],
+            **decision_info,
         }
 
         # 7. Persist only after analysis has succeeded.
@@ -160,7 +318,8 @@ async def analyze_uploaded_receipt(
             status="COMPLETED",
         )
 
-        return result
+        saved = get_receipt(upload_data["receipt_id"], user_id)
+        return _serialize_receipt_response(saved) if saved else result
 
     except HTTPException:
         raise
@@ -178,14 +337,346 @@ async def analyze_uploaded_receipt(
         )
 
 
+_SORT_OPTIONS = {
+    "checked_at",
+    "checked_at_desc",
+    "checked_at_asc",
+    "receipt_date",
+    "receipt_date_desc",
+    "receipt_date_asc",
+    "amount_desc",
+    "amount_asc",
+    "total_desc",
+    "total_asc",
+    "risk_desc",
+    "risk_asc",
+    "merchant_asc",
+    "merchant_desc",
+    "flags_desc",
+    "flags_asc",
+}
+
+
+def _safe_csv_cell(val) -> str:
+    if val is None:
+        return ""
+    text = str(val)
+    if text and text[0] in ("=", "+", "@", "\t", "\r"):
+        return "'" + text
+    if text.startswith("-") and not text[1:].replace(".", "", 1).isdigit():
+        return "'" + text
+    return text
+
+
+def _apply_manual_decision_for_record(
+    record: dict,
+    *,
+    decision: str,
+    note: str | None,
+    user: dict,
+    require_note_on_override: bool = True,
+) -> dict:
+    hydrated = record["result"] or {}
+    dup_status = ((hydrated.get("receipt") or {}).get("duplicate") or {}).get("status")
+    sys_dec = hydrated.get("system_decision") or record.get("system_decision")
+
+    target_map = {
+        "approved": "passed",
+        "rejected": "rejected",
+        "needs_review": "needs_review",
+    }
+    target_final = target_map[decision]
+    cleaned_note = note.strip() if isinstance(note, str) and note.strip() else None
+
+    if decision == "approved" and dup_status == "unresolved":
+        raise HTTPException(status_code=409, detail="Resolve the duplicate first")
+
+    is_override = (
+        (sys_dec == "rejected" and target_final == "passed")
+        or (sys_dec == "passed" and target_final == "rejected")
+        or (bool(record.get("duplicate_of")) and target_final == "passed")
+    )
+    if require_note_on_override and is_override and not cleaned_note:
+        raise HTTPException(
+            status_code=422,
+            detail="A note is required when overriding an automatic system decision.",
+        )
+
+    actor_label = user.get("email") or user.get("name") or user["uid"]
+    decided_at = datetime.now(timezone.utc).isoformat()
+    snapshot = _snapshot_from_record(record)
+    clear_dup = bool(record.get("duplicate_of")) and target_final == "passed"
+    spot_flag = False if target_final == "needs_review" else None
+
+    return update_receipt_manual_decision(
+        receipt_id=record["receipt_id"],
+        user_id=user["uid"],
+        final_decision=target_final,
+        decided_by=actor_label,
+        decided_at=decided_at,
+        note=cleaned_note,
+        snapshot=snapshot,
+        spot_check=spot_flag,
+        clear_duplicate_link=clear_dup,
+    )
+
+
 @api_router.get("/receipts")
-async def receipt_history(user: dict = Depends(get_current_user)):
-    return list_receipts(user["uid"])
+async def receipt_history(
+    status: str | None = Query(default=None),
+    q: str | None = Query(default=None),
+    receipt_date_from: str | None = Query(default=None),
+    receipt_date_to: str | None = Query(default=None),
+    checked_from: str | None = Query(default=None),
+    checked_to: str | None = Query(default=None),
+    currency: str | None = Query(default=None),
+    amount_min: float | None = Query(default=None),
+    amount_max: float | None = Query(default=None),
+    decision_source: str | None = Query(default=None),
+    reviewer: str | None = Query(default=None),
+    flag_reason: str | None = Query(default=None),
+    sort: str = Query(default="checked_at"),
+    date_field: Literal["checked_at", "receipt_date"] = Query(default="checked_at"),
+    date_from: str | None = Query(default=None, alias="from"),
+    to: str | None = Query(default=None),
+    page: int | None = Query(default=None, ge=1),
+    page_size: int | None = Query(default=None, ge=1, le=200),
+    user: dict = Depends(get_current_user),
+):
+    eff_sort = sort if sort in _SORT_OPTIONS else "checked_at"
+    res = query_receipts(
+        user["uid"],
+        status=status,
+        q=q,
+        receipt_date_from=receipt_date_from,
+        receipt_date_to=receipt_date_to,
+        checked_from=checked_from,
+        checked_to=checked_to,
+        date_field=date_field,
+        date_from=date_from,
+        date_to=to,
+        currency=currency,
+        amount_min=amount_min,
+        amount_max=amount_max,
+        decision_source=decision_source,
+        reviewer=reviewer,
+        flag_reason=flag_reason,
+        sort=eff_sort,
+        page=page,
+        page_size=page_size,
+    )
+    if page is not None or page_size is not None:
+        return res
+    return res["items"]
+
+
+@api_router.get("/receipts/export")
+async def export_receipts_csv(
+    status: str | None = Query(default=None),
+    q: str | None = Query(default=None),
+    receipt_date_from: str | None = Query(default=None),
+    receipt_date_to: str | None = Query(default=None),
+    checked_from: str | None = Query(default=None),
+    checked_to: str | None = Query(default=None),
+    currency: str | None = Query(default=None),
+    amount_min: float | None = Query(default=None),
+    amount_max: float | None = Query(default=None),
+    decision_source: str | None = Query(default=None),
+    reviewer: str | None = Query(default=None),
+    flag_reason: str | None = Query(default=None),
+    sort: str = Query(default="checked_at"),
+    ids: str | None = Query(default=None),
+    user: dict = Depends(get_current_user),
+):
+    eff_sort = sort if sort in _SORT_OPTIONS else "checked_at"
+    items = query_receipts(
+        user["uid"],
+        status=status,
+        q=q,
+        receipt_date_from=receipt_date_from,
+        receipt_date_to=receipt_date_to,
+        checked_from=checked_from,
+        checked_to=checked_to,
+        currency=currency,
+        amount_min=amount_min,
+        amount_max=amount_max,
+        decision_source=decision_source,
+        reviewer=reviewer,
+        flag_reason=flag_reason,
+        sort=eff_sort,
+    )["items"]
+
+    if ids:
+        wanted = {part.strip() for part in ids.split(",") if part.strip()}
+        items = [it for it in items if it.get("receipt_id") in wanted]
+
+    buf = io.StringIO()
+    writer = csv.writer(buf)
+    writer.writerow([
+        "receipt_id",
+        "merchant",
+        "invoice_number",
+        "receipt_date",
+        "raw_receipt_date",
+        "checked_at",
+        "currency",
+        "amount",
+        "system_decision",
+        "final_decision",
+        "decision_source",
+        "decided_by",
+        "reviewed_at",
+        "risk_score",
+        "flags_count",
+        "flag_reasons",
+        "duplicate_status",
+        "duplicate_of",
+    ])
+    for it in items:
+        flags = _extract_item_flag_reasons(it)
+        writer.writerow([
+            _safe_csv_cell(it.get("receipt_id")),
+            _safe_csv_cell(it.get("merchant")),
+            _safe_csv_cell(it.get("invoice_number")),
+            _safe_csv_cell(it.get("receipt_date") if it.get("receipt_date_valid") else ""),
+            _safe_csv_cell(it.get("raw_receipt_date")),
+            _safe_csv_cell(it.get("checked_at")),
+            _safe_csv_cell(it.get("currency") or "UNCONFIRMED"),
+            it.get("total") if it.get("total") is not None else "",
+            _safe_csv_cell(it.get("system_decision")),
+            _safe_csv_cell(it.get("final_decision")),
+            _safe_csv_cell(it.get("decision_source")),
+            _safe_csv_cell(it.get("decided_by")),
+            _safe_csv_cell(it.get("reviewed_at")),
+            (it.get("risk") or {}).get("score", 0),
+            len(flags),
+            _safe_csv_cell("; ".join(f["label"] for f in flags)),
+            _safe_csv_cell(it.get("duplicate_status")),
+            _safe_csv_cell(it.get("duplicate_of")),
+        ])
+
+    buf.seek(0)
+    return StreamingResponse(
+        iter([buf.getvalue()]),
+        media_type="text/csv; charset=utf-8",
+        headers={
+            "Content-Disposition": 'attachment; filename="receiptshield-receipts-export.csv"'
+        },
+    )
+
+
+@api_router.post("/receipts/bulk-decision")
+async def bulk_decide_receipts(
+    body: BulkDecisionRequest,
+    user: dict = Depends(get_current_user),
+):
+    cleaned_note = body.note.strip() if isinstance(body.note, str) and body.note.strip() else None
+    if body.decision == "rejected" and not cleaned_note:
+        raise HTTPException(
+            status_code=422,
+            detail="A note is required when rejecting receipts in bulk.",
+        )
+
+    seen_ids: list[str] = []
+    for raw_id in body.ids:
+        rid = str(raw_id or "").strip()
+        if rid and rid not in seen_ids:
+            seen_ids.append(rid)
+
+    results = []
+    succeeded = 0
+    failed = 0
+
+    for rid in seen_ids:
+        record = get_receipt_by_id(rid)
+        if record is None or record["result"] is None:
+            failed += 1
+            results.append({"receipt_id": rid, "status": "failed", "detail": "Receipt not found."})
+            continue
+        if record.get("user_id") != user["uid"]:
+            failed += 1
+            results.append({"receipt_id": rid, "status": "failed", "detail": "Permission denied."})
+            continue
+        try:
+            updated = _apply_manual_decision_for_record(
+                record,
+                decision=body.decision,
+                note=cleaned_note,
+                user=user,
+                require_note_on_override=True,
+            )
+            serialized = _serialize_receipt_response(updated)
+            succeeded += 1
+            results.append({
+                "receipt_id": rid,
+                "status": "updated",
+                "final_decision": serialized.get("final_decision"),
+                "receipt": serialized,
+            })
+        except HTTPException as exc:
+            failed += 1
+            results.append({
+                "receipt_id": rid,
+                "status": "failed",
+                "detail": str(exc.detail),
+            })
+
+    return {
+        "total": len(seen_ids),
+        "succeeded": succeeded,
+        "failed": failed,
+        "results": results,
+    }
 
 
 @api_router.get("/dashboard/stats")
 async def dashboard_stats(user: dict = Depends(get_current_user)):
     return get_dashboard_stats(user["uid"])
+
+
+@api_router.get("/stats")
+async def period_stats(
+    date_from: str | None = Query(default=None, alias="from"),
+    to: str | None = Query(default=None),
+    compare: bool = Query(default=False),
+    user: dict = Depends(get_current_user),
+):
+    return get_period_stats(
+        user["uid"],
+        date_from=date_from,
+        date_to=to,
+        compare=compare,
+    )
+
+
+@api_router.get("/stats/timeseries")
+async def stats_timeseries(
+    date_from: str | None = Query(default=None, alias="from"),
+    to: str | None = Query(default=None),
+    bucket: Literal["day", "week"] = Query(default="day"),
+    group_by: Literal["decision"] = Query(default="decision"),
+    user: dict = Depends(get_current_user),
+):
+    return get_stats_timeseries(
+        user["uid"],
+        date_from=date_from,
+        date_to=to,
+        bucket=bucket,
+        group_by=group_by,
+    )
+
+
+@api_router.get("/stats/flag-reasons")
+async def stats_flag_reasons(
+    date_from: str | None = Query(default=None, alias="from"),
+    to: str | None = Query(default=None),
+    user: dict = Depends(get_current_user),
+):
+    return get_stats_flag_reasons(
+        user["uid"],
+        date_from=date_from,
+        date_to=to,
+    )
 
 
 @api_router.get("/receipts/{receipt_id}")
@@ -198,11 +689,379 @@ async def receipt_details(
     if record is None or record["result"] is None:
         raise HTTPException(status_code=404, detail="Receipt not found.")
 
-    return {
-        **record["result"],
-        "receipt_id": record["receipt_id"],
-        "created_at": record["created_at"],
+    return _serialize_receipt_response(record)
+
+
+@api_router.api_route("/receipts/{receipt_id}/review", methods=["PATCH", "POST"])
+async def review_receipt_decision(
+    receipt_id: str,
+    body: ReviewDecisionRequest,
+    user: dict = Depends(get_current_user),
+):
+    record = _get_owned_receipt_or_raise(receipt_id, user)
+
+    dup_status = (
+        (record["result"].get("receipt") or {}).get("duplicate") or {}
+    ).get("status")
+    if body.decision == "approved" and dup_status == "unresolved":
+        raise HTTPException(status_code=409, detail="Resolve the duplicate first")
+
+    cleaned_note = (
+        body.note.strip()
+        if isinstance(body.note, str) and body.note.strip()
+        else None
+    )
+
+    if body.decision in {"approved", "rejected"}:
+        reviewer_label = user.get("email") or user.get("name") or user["uid"]
+        reviewed_at = datetime.now(timezone.utc).isoformat()
+        target_final = "passed" if body.decision == "approved" else "rejected"
+        updated = update_receipt_manual_decision(
+            receipt_id=receipt_id,
+            user_id=user["uid"],
+            final_decision=target_final,
+            decided_by=reviewer_label,
+            decided_at=reviewed_at,
+            note=cleaned_note,
+            snapshot=_snapshot_from_record(record),
+        )
+    else:
+        updated = undo_receipt_manual_decision(receipt_id, user["uid"])
+
+    return _serialize_receipt_response(updated)
+
+
+@api_router.post("/receipts/{receipt_id}/decision")
+async def decide_receipt(
+    receipt_id: str,
+    body: ManualDecisionRequest,
+    user: dict = Depends(get_current_user),
+):
+    record = _get_owned_receipt_or_raise(receipt_id, user)
+    updated = _apply_manual_decision_for_record(
+        record,
+        decision=body.decision,
+        note=body.note,
+        user=user,
+        require_note_on_override=True,
+    )
+    return _serialize_receipt_response(updated)
+
+
+@api_router.post("/receipts/{receipt_id}/decision/undo")
+async def undo_receipt_decision(
+    receipt_id: str,
+    user: dict = Depends(get_current_user),
+):
+    _get_owned_receipt_or_raise(receipt_id, user)
+    updated = undo_receipt_manual_decision(receipt_id, user["uid"])
+    return _serialize_receipt_response(updated)
+
+
+@api_router.patch("/receipts/{receipt_id}/currency")
+async def confirm_receipt_currency_endpoint(
+    receipt_id: str,
+    body: CurrencyConfirmRequest,
+    user: dict = Depends(get_current_user),
+):
+    record = _get_owned_receipt_or_raise(receipt_id, user)
+    code, is_valid = validate_currency_code(body.currency)
+    if not is_valid or not code:
+        raise HTTPException(status_code=422, detail="Provide a valid 3-letter ISO 4217 currency code.")
+
+    updated_result = copy.deepcopy(record["result"])
+    rec = dict(updated_result.get("receipt") or {})
+    rec.setdefault("detected_currency", rec.get("currency"))
+    rec.setdefault("detected_currency_symbol", rec.get("currency_symbol"))
+    symbol = PREFERRED_SYMBOLS.get(code) or rec.get("currency_symbol")
+    rec["currency"] = code
+    rec["currency_symbol"] = symbol
+    rec["currency_confidence"] = "confirmed"
+    rec["currency_needs_review"] = False
+    rec["uncertain_fields"] = [f for f in (rec.get("uncertain_fields") or []) if f != "currency"]
+    updated_result["receipt"] = rec
+
+    refreshed_ver = verify_receipt(rec)
+    existing_dup = (updated_result.get("verification") or {}).get("duplicate") or {}
+    refreshed_ver["duplicate"] = existing_dup
+    updated_result["verification"] = refreshed_ver
+
+    refreshed_risk = calculate_risk(
+        refreshed_ver,
+        existing_dup,
+        updated_result.get("tampering_analysis"),
+        rec,
+    )
+    updated_result["risk"] = refreshed_risk
+    updated_result["recommendation"] = refreshed_risk.get("recommendation", "")
+
+    eval_out = evaluate_system_decision(
+        verification=refreshed_ver,
+        duplicates=existing_dup,
+        tampering_analysis=updated_result.get("tampering_analysis"),
+        receipt=rec,
+        risk=refreshed_risk,
+        shadow_mode=config.SHADOW_MODE,
+        spot_check_percent=0.0,
+    )
+    actor_label = user.get("email") or user.get("name") or user["uid"]
+    confirmed_at = datetime.now(timezone.utc).isoformat()
+
+    updated = update_receipt_currency_and_result(
+        receipt_id=receipt_id,
+        user_id=user["uid"],
+        currency=code,
+        currency_symbol=symbol,
+        confirmed_by=actor_label,
+        confirmed_at=confirmed_at,
+        updated_result=updated_result,
+        final_decision=eval_out["final_decision"],
+        decision_source="user",
+        decision_reasons=eval_out["decision_reasons"],
+    )
+    return _serialize_receipt_response(updated)
+
+
+@api_router.post("/receipts/{receipt_id}/payout")
+async def payout_receipt(
+    receipt_id: str,
+    user: dict = Depends(get_current_user),
+):
+    record = _get_owned_receipt_or_raise(receipt_id, user)
+    hydrated = record["result"] or {}
+    final_dec = hydrated.get("final_decision")
+    is_dup = bool(hydrated.get("duplicate_of") or record.get("duplicate_of"))
+    if is_dup or final_dec not in {"passed", "approved"}:
+        raise HTTPException(
+            status_code=409,
+            detail="Only receipts with final_decision 'passed' or 'approved' can be paid out.",
+        )
+
+    actor_label = user.get("email") or user.get("name") or user["uid"]
+    paid_at = datetime.now(timezone.utc).isoformat()
+    updated = mark_receipt_paid_out(
+        receipt_id=receipt_id,
+        user_id=user["uid"],
+        paid_by=actor_label,
+        paid_at=paid_at,
+    )
+    return _serialize_receipt_response(updated)
+
+
+@api_router.post("/receipts/{receipt_id}/duplicate-decision")
+async def resolve_receipt_duplicate(
+    receipt_id: str,
+    body: DuplicateDecisionRequest,
+    user: dict = Depends(get_current_user),
+):
+    record = _get_owned_receipt_or_raise(receipt_id, user)
+    actor_label = user.get("email") or user.get("name") or user["uid"]
+    decided_at = datetime.now(timezone.utc).isoformat()
+
+    updated_result = copy.deepcopy(record["result"])
+    existing_ver = updated_result.setdefault("verification", {})
+    existing_dup = copy.deepcopy(existing_ver.get("duplicate") or {})
+    existing_risk = copy.deepcopy(updated_result.get("risk") or {})
+    snapshot = {
+        "duplicate": existing_dup,
+        "risk": existing_risk,
+        "recommendation": updated_result.get("recommendation", ""),
+        "final_decision": updated_result.get("final_decision") or record.get("final_decision"),
+        "decision_source": updated_result.get("decision_source") or record.get("decision_source") or "system",
+        "decided_by": updated_result.get("decided_by") or record.get("decided_by") or "system",
+        "decided_at": updated_result.get("decided_at") or record.get("decided_at") or record.get("created_at"),
+        "duplicate_of": record.get("duplicate_of"),
+        "decision_reasons": updated_result.get("decision_reasons") or [],
     }
+
+    if body.decision == "duplicate":
+        if body.original_id == receipt_id:
+            raise HTTPException(
+                status_code=422,
+                detail="A receipt cannot be marked as a duplicate of itself.",
+            )
+        orig_record = get_receipt_by_id(body.original_id)
+        if orig_record is None:
+            raise HTTPException(status_code=404, detail="Original receipt not found.")
+        if orig_record.get("user_id") != user["uid"]:
+            raise HTTPException(
+                status_code=403,
+                detail="You do not have permission to link that original receipt.",
+            )
+
+        updated_reasons = list(updated_result.get("decision_reasons") or [])
+        if not any(r.get("key") == "duplicate_of" for r in updated_reasons if isinstance(r, dict)):
+            updated_reasons.append({
+                "key": "duplicate_of",
+                "reason": f"Confirmed as duplicate of {body.original_id}.",
+                "points": config.RISK_POINTS["exact_duplicate"],
+            })
+
+        updated = update_receipt_duplicate_decision(
+            receipt_id=receipt_id,
+            user_id=user["uid"],
+            duplicate_status="duplicate",
+            duplicate_decision="duplicate",
+            duplicate_of=body.original_id,
+            duplicate_note=body.note,
+            duplicate_decided_by=actor_label,
+            duplicate_decided_at=decided_at,
+            snapshot=snapshot,
+            dismissed_ids=None,
+            updated_result=updated_result,
+            final_decision="rejected",
+            decision_source="user",
+            decision_reasons=updated_reasons,
+        )
+        return _serialize_receipt_response(updated)
+
+    # decision == "not_duplicate"
+    dismissed_ids = _collect_current_matched_ids(record)
+    if body.original_id and body.original_id not in dismissed_ids and body.original_id != receipt_id:
+        dismissed_ids.append(body.original_id)
+
+    cleared_dup = copy.deepcopy(existing_dup)
+    for key in ("exact_file", "transaction", "visual_similarity"):
+        entry = cleared_dup.get(key)
+        if isinstance(entry, dict) and entry.get("status") in {"MATCH", "POTENTIAL_MATCH"}:
+            entry["status"] = "CLEAR"
+            entry["matched_receipt_id"] = None
+            if key == "transaction":
+                entry["message"] = "Marked as not a duplicate by reviewer."
+
+    existing_ver["duplicate"] = cleared_dup
+    recalculated_risk = calculate_risk(
+        existing_ver,
+        cleared_dup,
+        updated_result.get("tampering_analysis"),
+        updated_result.get("receipt"),
+    )
+    updated_result["risk"] = recalculated_risk
+    updated_result["recommendation"] = recalculated_risk.get("recommendation", "")
+
+    eval_out = evaluate_system_decision(
+        verification=existing_ver,
+        duplicates=cleared_dup,
+        tampering_analysis=updated_result.get("tampering_analysis"),
+        receipt=updated_result.get("receipt"),
+        risk=recalculated_risk,
+        shadow_mode=config.SHADOW_MODE,
+        spot_check_percent=0.0,
+    )
+
+    updated = update_receipt_duplicate_decision(
+        receipt_id=receipt_id,
+        user_id=user["uid"],
+        duplicate_status="not_duplicate",
+        duplicate_decision="not_duplicate",
+        duplicate_of=None,
+        duplicate_note=body.note,
+        duplicate_decided_by=actor_label,
+        duplicate_decided_at=decided_at,
+        snapshot=snapshot,
+        dismissed_ids=dismissed_ids,
+        updated_result=updated_result,
+        final_decision=eval_out["final_decision"],
+        decision_source="user",
+        decision_reasons=eval_out["decision_reasons"],
+    )
+    return _serialize_receipt_response(updated)
+
+
+@api_router.post("/receipts/{receipt_id}/duplicate-decision/undo")
+async def undo_receipt_duplicate_decision(
+    receipt_id: str,
+    user: dict = Depends(get_current_user),
+):
+    record = _get_owned_receipt_or_raise(receipt_id, user)
+    restored_result = copy.deepcopy(record["result"])
+    raw_snapshot = record.get("duplicate_snapshot_json")
+
+    restored_final = None
+    restored_source = None
+    restored_by = None
+    restored_at = None
+    restored_dup_of = None
+    restored_reasons = None
+
+    if raw_snapshot:
+        try:
+            snap = json.loads(raw_snapshot)
+            restored_dup = snap.get("duplicate") or {}
+            restored_result.setdefault("verification", {})["duplicate"] = restored_dup
+            restored_risk = snap.get("risk") or calculate_risk(
+                restored_result["verification"],
+                restored_dup,
+                restored_result.get("tampering_analysis"),
+                restored_result.get("receipt"),
+            )
+            restored_result["risk"] = restored_risk
+            restored_result["recommendation"] = snap.get(
+                "recommendation", restored_risk.get("recommendation", "")
+            )
+            restored_final = snap.get("final_decision")
+            restored_source = snap.get("decision_source")
+            restored_by = snap.get("decided_by")
+            restored_at = snap.get("decided_at")
+            restored_dup_of = snap.get("duplicate_of")
+            restored_reasons = snap.get("decision_reasons")
+        except Exception:
+            raw_snapshot = None
+
+    if not raw_snapshot:
+        stored_path = (PROJECT_ROOT / "storage" / "originals" / record["stored_filename"]).resolve()
+        restored_dup = detect_duplicates(
+            {"sha256": record.get("sha256"), "stored_path": str(stored_path)},
+            restored_result.get("receipt") or {},
+            user["uid"],
+            exclude_receipt_id=receipt_id,
+        )
+        restored_result.setdefault("verification", {})["duplicate"] = restored_dup
+        restored_risk = calculate_risk(
+            restored_result["verification"],
+            restored_dup,
+            restored_result.get("tampering_analysis"),
+            restored_result.get("receipt"),
+        )
+        restored_result["risk"] = restored_risk
+        restored_result["recommendation"] = restored_risk.get("recommendation", "")
+        eval_out = evaluate_system_decision(
+            verification=restored_result["verification"],
+            duplicates=restored_dup,
+            tampering_analysis=restored_result.get("tampering_analysis"),
+            receipt=restored_result.get("receipt"),
+            risk=restored_risk,
+            shadow_mode=config.SHADOW_MODE,
+            spot_check_percent=0.0,
+        )
+        restored_final = eval_out["final_decision"]
+        restored_source = "system"
+        restored_by = "system"
+        restored_at = record.get("created_at")
+        restored_dup_of = eval_out.get("duplicate_of")
+        restored_reasons = eval_out["decision_reasons"]
+
+    ver_dup = (restored_result.get("verification") or {}).get("duplicate") or {}
+    has_match = any(
+        isinstance(ver_dup.get(k), dict)
+        and ver_dup[k].get("status") in {"MATCH", "POTENTIAL_MATCH"}
+        for k in ("exact_file", "transaction", "visual_similarity")
+    )
+    restored_status = "unresolved" if has_match else "clear"
+
+    updated = clear_receipt_duplicate_decision(
+        receipt_id=receipt_id,
+        user_id=user["uid"],
+        restored_result=restored_result,
+        restored_status=restored_status,
+        restored_final_decision=restored_final,
+        restored_decision_source=restored_source,
+        restored_decided_by=restored_by,
+        restored_decided_at=restored_at,
+        restored_duplicate_of=restored_dup_of,
+        restored_decision_reasons=restored_reasons,
+    )
+    return _serialize_receipt_response(updated)
 
 
 @api_router.get("/receipts/{receipt_id}/file")
@@ -239,7 +1098,16 @@ async def receipt_audit_report(
     if record is None or record["result"] is None:
         raise HTTPException(status_code=404, detail="Receipt not found.")
 
-    pdf_bytes = generate_audit_report(record["result"])
+    pdf_bytes = generate_audit_report({
+        **record["result"],
+        "receipt_id": record["receipt_id"],
+        "review_status": record.get("review_status"),
+        "reviewed_by": record.get("reviewed_by"),
+        "reviewed_at": record.get("reviewed_at"),
+        "review_note": record.get("review_note"),
+        "duplicate_of": record.get("duplicate_of"),
+        "duplicate_decision": record.get("duplicate_decision"),
+    })
 
     return Response(
         content=pdf_bytes,
