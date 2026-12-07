@@ -786,3 +786,21 @@ export async function payoutReceipt(receiptId) {
     `/api/receipts/${encodeURIComponent(receiptId)}/payout`
   );
 }
+
+
+export async function deleteReceipt(receiptId) {
+  const path = `/api/receipts/${encodeURIComponent(receiptId)}`;
+  const requestUrl = `${API_BASE_URL}${path}`;
+  const response = await authorizedFetch(path, { method: 'DELETE' });
+
+  if (!response.ok) {
+    throw await parseErrorResponse(response, 'DELETE', requestUrl);
+  }
+
+  receiptCache.delete(receiptId);
+  if (response.status === 204) {
+    return null;
+  }
+  return response.json().catch(() => null);
+}
+

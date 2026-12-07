@@ -38,6 +38,7 @@ import { useToast } from '../context/ToastContext';
 import {
   bulkDecideReceipts,
   exportReceiptsCsv,
+  deleteReceipt,
   getReceiptsPage,
   undoReceiptDecision,
 } from '../services/api';
@@ -385,6 +386,32 @@ export default function ReceiptsPage() {
     }
   }
 
+  const [deletingId, setDeletingId] = useState(null);
+
+  async function handleDeleteReceipt(row) {
+    setOpenMenuId(null);
+    const label = row.merchant || formatShortReceiptId(row.receipt_id);
+    if (!window.confirm(`Delete receipt "${label}"? This will permanently remove the record and its stored file.`)) {
+      return;
+    }
+
+    setDeletingId(row.receipt_id);
+    try {
+      await deleteReceipt(row.receipt_id);
+      setSelectedIds((prev) => prev.filter((id) => id !== row.receipt_id));
+      if (drawerReceiptId === row.receipt_id) {
+        setDrawerReceiptId(null);
+      }
+      showToast('Receipt deleted.');
+      await fetchList();
+    } catch (err) {
+      showToast(err?.message || 'Could not delete receipt.', 'error');
+    } finally {
+      setDeletingId(null);
+    }
+  }
+
+
   const drawerSummary = useMemo(
     () => normalizedRows.find((r) => r.receipt_id === drawerReceiptId)?.raw || null,
     [normalizedRows, drawerReceiptId]
@@ -437,9 +464,8 @@ export default function ReceiptsPage() {
                 role="tab"
                 aria-selected={active}
                 onClick={() => updateFilters({ status: tab.id })}
-                className={`inline-flex items-center gap-2 rounded-[10px] px-3.5 py-1.5 text-[13px] font-semibold transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary ${
-                  active ? 'bg-card text-ink shadow-sm' : 'text-muted hover:text-ink'
-                }`}
+                className={`inline-flex items-center gap-2 rounded-[10px] px-3.5 py-1.5 text-[13px] font-semibold transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary ${active ? 'bg-card text-ink shadow-sm' : 'text-muted hover:text-ink'
+                  }`}
               >
                 <span>{tab.label}</span>
                 {tab.count !== null && tab.count !== undefined && (
@@ -478,11 +504,10 @@ export default function ReceiptsPage() {
                 type="button"
                 aria-expanded={filtersExpanded}
                 onClick={() => setFiltersExpanded((v) => !v)}
-                className={`rs-btn-secondary !py-2 !px-3.5 text-[13px] ${
-                  activeFilterCount > 0
+                className={`rs-btn-secondary !py-2 !px-3.5 text-[13px] ${activeFilterCount > 0
                     ? 'border-primary/50 text-primary dark:text-active-nav-text'
                     : ''
-                }`}
+                  }`}
               >
                 <SlidersHorizontal className="h-4 w-4" aria-hidden="true" />
                 <span>Filters</span>
@@ -813,11 +838,10 @@ export default function ReceiptsPage() {
         {bulkReport && (
           <div
             role="status"
-            className={`rs-card p-4 border ${
-              bulkReport.failed > 0
+            className={`rs-card p-4 border ${bulkReport.failed > 0
                 ? 'border-[var(--dot-amber)] bg-[var(--warning-bg)]/40'
                 : 'border-[var(--dot-green)] bg-[var(--success-bg)]/30'
-            }`}
+              }`}
           >
             <div className="flex items-start justify-between gap-3">
               <div>
@@ -925,7 +949,7 @@ export default function ReceiptsPage() {
           <div className="rs-card overflow-hidden">
             {/* Mobile Cards (< md) */}
             <div className="md:hidden divide-y divide-line">
-              {normalizedRows.map((row) => {
+              {normalizedRows.map((row, rowIndex) => {
                 const checked = selectedIds.includes(row.receipt_id);
                 const riskBadge = getRiskLevelBadge(row.risk?.level, {
                   finalDecision: row.decisionInfo.finalDecision,
@@ -1068,21 +1092,21 @@ export default function ReceiptsPage() {
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-line text-[13px]">
-                  {normalizedRows.map((row) => {
+                  {normalizedRows.map((row, rowIndex) => {
                     const checked = selectedIds.includes(row.receipt_id);
                     const riskBadge = getRiskLevelBadge(row.risk?.level, {
                       finalDecision: row.decisionInfo.finalDecision,
                     });
                     const isUserReviewed = row.decisionInfo.decisionSource === 'user';
                     const menuOpen = openMenuId === row.receipt_id;
+                    const openUpward = rowIndex >= normalizedRows.length - 3;
 
                     return (
                       <tr
                         key={row.receipt_id}
                         onClick={() => setDrawerReceiptId(row.receipt_id)}
-                        className={`cursor-pointer transition-colors ${
-                          checked ? 'bg-soft/70' : 'hover:bg-soft/50'
-                        }`}
+                        className={`cursor-pointer transition-colors ${checked ? 'bg-soft/70' : 'hover:bg-soft/50'
+                          }`}
                       >
                         <td
                           className="px-4 py-3.5 align-middle"
@@ -1167,11 +1191,10 @@ export default function ReceiptsPage() {
                         {visibleColumns.flags && (
                           <td className="px-4 py-3.5 whitespace-nowrap align-middle">
                             <span
-                              className={`inline-flex items-center rounded-full px-2.5 py-0.5 text-[12px] font-bold tabular-nums ${
-                                row.flags.count > 0
+                              className={`inline-flex items-center rounded-full px-2.5 py-0.5 text-[12px] font-bold tabular-nums ${row.flags.count > 0
                                   ? 'bg-[var(--warning-bg)] text-[var(--warning-text)]'
                                   : 'bg-soft text-muted'
-                              }`}
+                                }`}
                             >
                               {row.flags.count}
                             </span>
@@ -1200,7 +1223,8 @@ export default function ReceiptsPage() {
                           {menuOpen && (
                             <div
                               role="menu"
-                              className="absolute right-4 mt-1 w-52 rounded-[14px] border border-line bg-card p-1.5 shadow-xl z-30 text-left text-[13px]"
+                              className={`absolute right-4 w-52 rounded-[14px] border border-line bg-card p-1.5 shadow-xl z-30 text-left text-[13px] ${openUpward ? 'bottom-full mb-1' : 'mt-1'
+                                }`}
                             >
                               <button
                                 type="button"
@@ -1246,6 +1270,18 @@ export default function ReceiptsPage() {
                                   Restore auto decision
                                 </button>
                               )}
+                              <div className="my-1 border-t border-line" />
+                              <button
+                                type="button"
+                                role="menuitem"
+                                disabled={deletingId === row.receipt_id}
+                                onClick={() => handleDeleteReceipt(row)}
+                                className="w-full flex items-center gap-2 rounded-[10px] px-3 py-2 text-[var(--danger-text)] hover:bg-[var(--danger-bg)]/60 disabled:opacity-50"
+                              >
+                                <Trash2 className="h-4 w-4" aria-hidden="true" />
+                                {deletingId === row.receipt_id ? 'Deleting...' : 'Delete receipt'}
+                              </button>
+
                             </div>
                           )}
                         </td>
@@ -1357,9 +1393,8 @@ function SortTh({ colKey, label, currentSort, onSort }) {
       >
         <span>{label}</span>
         <Icon
-          className={`h-3.5 w-3.5 shrink-0 ${
-            ariaSort ? 'text-primary dark:text-active-nav-text' : 'opacity-50'
-          }`}
+          className={`h-3.5 w-3.5 shrink-0 ${ariaSort ? 'text-primary dark:text-active-nav-text' : 'opacity-50'
+            }`}
           aria-hidden="true"
         />
       </button>
