@@ -376,19 +376,18 @@ async def analyze_uploaded_receipt(
     user_id = user["uid"]
 
     # Validate and store the original upload.
-    upload_data = await save_receipt(file)
+    upload_data = await save_receipt(file, user_id)
 
     try:
         return await _run_analyze_pipeline(upload_data, user_id)
 
     except HTTPException:
         # Clean up stored file if a known HTTPException happens mid-pipeline
-        delete_receipt_bytes(upload_data)
+        delete_receipt_bytes(upload_data.get("stored_filename") or "")
         raise
 
     except Exception as exc:
-        stored_path = Path(upload_data["stored_path"])
-        stored_path.unlink(missing_ok=True)
+        delete_receipt_bytes(upload_data.get("stored_filename") or "")
 
         print(f"Receipt analysis failed: {type(exc).__name__}: {exc}")
 

@@ -2005,8 +2005,9 @@ def get_dashboard_stats(user_id: str):
     return counts
 
 def delete_receipt(receipt_id: str, user_id: str) -> dict | None:
-    """Delete a receipt owned by user_id and return the deleted record, or None if not found."""
+    """Delete a receipt owned by user_id, clean up dismissal/reference rows, and return deleted metadata."""
     with get_connection() as connection:
+        _ensure_receipt_columns(connection)
         row = connection.execute(
             """
             SELECT receipt_id, user_id, stored_filename, original_filename
@@ -2021,10 +2022,28 @@ def delete_receipt(receipt_id: str, user_id: str) -> dict | None:
 
         connection.execute(
             """
+            DELETE FROM duplicate_dismissals
+            WHERE user_id = ? AND (receipt_id = ? OR matched_receipt_id = ?)
+            """,
+            (user_id, receipt_id, receipt_id),
+        )
+        connection.execute(
+            """
+            UPDATE receipts
+            SET duplicate_of = NULL,
+                duplicate_decision = CASE WHEN duplicate_of = ? THEN NULL ELSE duplicate_decision END,
+                duplicate_status = CASE WHEN duplicate_of = ? THEN 'clear' ELSE duplicate_status END
+            WHERE user_id = ? AND duplicate_of = ?
+            """,
+            (receipt_id, receipt_id, user_id, receipt_id),
+        )
+        connection.execute(
+            """
             DELETE FROM receipts
             WHERE receipt_id = ? AND user_id = ?
             """,
             (receipt_id, user_id),
         )
+        connection.commit()
 
     return dict(row)

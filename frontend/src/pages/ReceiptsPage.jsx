@@ -23,6 +23,7 @@ import {
 } from 'lucide-react';
 import AppShell from '../components/AppShell';
 import BulkDecisionModal from '../components/BulkDecisionModal';
+import ConfirmDeleteDialog from '../components/ConfirmDeleteDialog';
 import DecisionStatusBadges from '../components/DecisionStatusBadges';
 import ErrorBanner from '../components/ErrorBanner';
 import {
@@ -128,7 +129,8 @@ export default function ReceiptsPage() {
 
   const [selectedIds, setSelectedIds] = useState([]);
   const [drawerReceiptId, setDrawerReceiptId] = useState(null);
-  const [openMenuId, setOpenMenuId] = useState(null);
+  const [openMenu, setOpenMenu] = useState(null);
+  const [deleteTarget, setDeleteTarget] = useState(null);
 
   const [bulkModal, setBulkModal] = useState({ open: false, action: 'approved' });
   const [bulkSubmitting, setBulkSubmitting] = useState(false);
@@ -158,7 +160,7 @@ export default function ReceiptsPage() {
     return () => window.clearTimeout(timer);
   }, [searchInput, filters.q, updateFilters]);
 
-  // Close menus on outside click
+  // Close menus on outside click, Escape, or scroll
   useEffect(() => {
     const handleOutside = (e) => {
       if (toolbarRef.current && !toolbarRef.current.contains(e.target)) {
@@ -166,11 +168,21 @@ export default function ReceiptsPage() {
         setViewsMenuOpen(false);
       }
       if (!e.target.closest?.('[data-row-menu]')) {
-        setOpenMenuId(null);
+        setOpenMenu(null);
       }
     };
+    const handleKey = (e) => {
+      if (e.key === 'Escape') setOpenMenu(null);
+    };
+    const handleScroll = () => setOpenMenu(null);
     document.addEventListener('mousedown', handleOutside);
-    return () => document.removeEventListener('mousedown', handleOutside);
+    document.addEventListener('keydown', handleKey);
+    window.addEventListener('scroll', handleScroll, true);
+    return () => {
+      document.removeEventListener('mousedown', handleOutside);
+      document.removeEventListener('keydown', handleKey);
+      window.removeEventListener('scroll', handleScroll, true);
+    };
   }, []);
 
   const fetchList = useCallback(async () => {
@@ -376,7 +388,7 @@ export default function ReceiptsPage() {
   }
 
   async function handleRestoreAutoDecision(row) {
-    setOpenMenuId(null);
+    setOpenMenu(null);
     try {
       await undoReceiptDecision(row.receipt_id);
       showToast('Restored automatic system decision.');
@@ -388,22 +400,72 @@ export default function ReceiptsPage() {
 
   const [deletingId, setDeletingId] = useState(null);
 
-  async function handleDeleteReceipt(row) {
-    setOpenMenuId(null);
-    const label = row.merchant || formatShortReceiptId(row.receipt_id);
-    if (!window.confirm(`Delete receipt "${label}"? This will permanently remove the record and its stored file.`)) {
-      return;
-    }
+  function requestDeleteReceipt(row) {
+    setOpenMenu(null);
+    setDeleteTarget({
+      ids: [row.receipt_id],
+      label: row.merchant || formatShortReceiptId(row.receipt_id),
+    });
+  }
 
-    setDeletingId(row.receipt_id);
+  function requestBulkDelete() {
+    if (selectedIds.length === 0) return;
+    setOpenMenu(null);
+    if (selectedIds.length === 1) {
+      const id = selectedIds[0];
+      const match = normalizedRows.find((r) => r.receipt_id === id);
+      setDeleteTarget({
+        ids: [id],
+        label: match?.merchant || formatShortReceiptId(id),
+      });
+    } else {
+      setDeleteTarget({
+        ids: [...selectedIds],
+        label: '',
+      });
+    }
+  }
+
+  async function handleConfirmDeleteReceipt() {
+    const ids = deleteTarget?.ids || [];
+    if (ids.length === 0 || deletingId) return;
+    setDeletingId(ids.length === 1 ? ids[0] : '__bulk__');
     try {
-      await deleteReceipt(row.receipt_id);
-      setSelectedIds((prev) => prev.filter((id) => id !== row.receipt_id));
-      if (drawerReceiptId === row.receipt_id) {
-        setDrawerReceiptId(null);
+      const results = await Promise.allSettled(ids.map((id) => deleteReceipt(id)));
+      const deletedSet = new Set();
+      let firstError = null;
+      results.forEach((res, idx) => {
+        if (res.status === 'fulfilled') {
+          deletedSet.add(ids[idx]);
+        } else if (!firstError) {
+          firstError = res.reason;
+        }
+      });
+
+      setDeleteTarget(null);
+      if (deletedSet.size > 0) {
+        setSelectedIds((prev) => prev.filter((id) => !deletedSet.has(id)));
+        if (drawerReceiptId && deletedSet.has(drawerReceiptId)) {
+          setDrawerReceiptId(null);
+        }
       }
-      showToast('Receipt deleted.');
-      await fetchList();
+
+      if (deletedSet.size === ids.length) {
+        showToast(
+          ids.length === 1 ? 'Receipt deleted.' : `Deleted ${deletedSet.size} receipts.`
+        );
+      } else if (deletedSet.size > 0) {
+        showToast(
+          `Deleted ${deletedSet.size} of ${ids.length} receipts; ${ids.length - deletedSet.size} failed.`,
+          'error'
+        );
+      } else {
+        showToast(firstError?.message || 'Could not delete receipt.', 'error');
+      }
+
+      if (deletedSet.size > 0) {
+        await fetchList();
+      }
     } catch (err) {
       showToast(err?.message || 'Could not delete receipt.', 'error');
     } finally {
@@ -911,6 +973,15 @@ export default function ReceiptsPage() {
               </button>
               <button
                 type="button"
+                disabled={Boolean(deletingId) || selectedIds.length === 0}
+                onClick={requestBulkDelete}
+                className="inline-flex items-center gap-1.5 rounded-[10px] border border-[var(--danger-border)] bg-card text-[var(--danger-text)] px-3 py-1.5 text-[13px] font-semibold hover:bg-[var(--danger-bg)] disabled:opacity-50"
+              >
+                <Trash2 className="h-4 w-4" aria-hidden="true" />
+                Delete
+              </button>
+              <button
+                type="button"
                 disabled={exporting}
                 onClick={() => handleExportCsv(true)}
                 className="rs-btn-secondary !py-1.5 !px-3 text-[13px]"
@@ -949,7 +1020,7 @@ export default function ReceiptsPage() {
           <div className="rs-card overflow-hidden">
             {/* Mobile Cards (< md) */}
             <div className="md:hidden divide-y divide-line">
-              {normalizedRows.map((row, rowIndex) => {
+              {normalizedRows.map((row) => {
                 const checked = selectedIds.includes(row.receipt_id);
                 const riskBadge = getRiskLevelBadge(row.risk?.level, {
                   finalDecision: row.decisionInfo.finalDecision,
@@ -1003,12 +1074,22 @@ export default function ReceiptsPage() {
                           tone={row.flags.count > 0 ? 'amber' : 'neutral'}
                         />
                       </div>
-                      <Link
-                        to={`/receipts/${row.receipt_id}`}
-                        className="text-[12px] font-semibold text-primary dark:text-active-nav-text hover:underline"
-                      >
-                        Details
-                      </Link>
+                      <div className="flex items-center gap-3">
+                        <button
+                          type="button"
+                          onClick={() => requestDeleteReceipt(row)}
+                          className="text-[12px] font-semibold text-[var(--danger-text)] hover:underline inline-flex items-center gap-1"
+                        >
+                          <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                          Delete
+                        </button>
+                        <Link
+                          to={`/receipts/${row.receipt_id}`}
+                          className="text-[12px] font-semibold text-primary dark:text-active-nav-text hover:underline"
+                        >
+                          Details
+                        </Link>
+                      </div>
                     </div>
                   </div>
                 );
@@ -1092,14 +1173,12 @@ export default function ReceiptsPage() {
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-line text-[13px]">
-                  {normalizedRows.map((row, rowIndex) => {
+                  {normalizedRows.map((row) => {
                     const checked = selectedIds.includes(row.receipt_id);
                     const riskBadge = getRiskLevelBadge(row.risk?.level, {
                       finalDecision: row.decisionInfo.finalDecision,
                     });
-                    const isUserReviewed = row.decisionInfo.decisionSource === 'user';
-                    const menuOpen = openMenuId === row.receipt_id;
-                    const openUpward = rowIndex >= normalizedRows.length - 3;
+                    const menuOpen = openMenu?.row?.receipt_id === row.receipt_id;
 
                     return (
                       <tr
@@ -1202,7 +1281,7 @@ export default function ReceiptsPage() {
                         )}
 
                         <td
-                          className="px-3 py-3.5 text-right align-middle relative"
+                          className="px-3 py-3.5 text-right align-middle"
                           data-row-menu
                           onClick={(e) => e.stopPropagation()}
                         >
@@ -1210,80 +1289,31 @@ export default function ReceiptsPage() {
                             type="button"
                             aria-label={`Actions for ${row.merchant || row.receipt_id}`}
                             aria-expanded={menuOpen}
-                            onClick={() =>
-                              setOpenMenuId((curr) =>
-                                curr === row.receipt_id ? null : row.receipt_id
-                              )
-                            }
+                            onClick={(e) => {
+                              if (menuOpen) {
+                                setOpenMenu(null);
+                                return;
+                              }
+                              const rect = e.currentTarget.getBoundingClientRect();
+                              const menuWidth = 216;
+                              const estHeight = 230;
+                              const left = Math.max(
+                                12,
+                                Math.min(window.innerWidth - menuWidth - 12, rect.right - menuWidth)
+                              );
+                              const spaceBelow = window.innerHeight - rect.bottom;
+                              const flipUp = spaceBelow < estHeight && rect.top >= estHeight;
+                              setOpenMenu({
+                                row,
+                                left,
+                                top: flipUp ? undefined : rect.bottom + 6,
+                                bottom: flipUp ? window.innerHeight - rect.top + 6 : undefined,
+                              });
+                            }}
                             className="h-8 w-8 rounded-[8px] text-muted hover:text-ink hover:bg-soft inline-flex items-center justify-center focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary"
                           >
                             <MoreVertical className="h-4 w-4" aria-hidden="true" />
                           </button>
-
-                          {menuOpen && (
-                            <div
-                              role="menu"
-                              className={`absolute right-4 w-52 rounded-[14px] border border-line bg-card p-1.5 shadow-xl z-30 text-left text-[13px] ${openUpward ? 'bottom-full mb-1' : 'mt-1'
-                                }`}
-                            >
-                              <button
-                                type="button"
-                                role="menuitem"
-                                onClick={() => {
-                                  setOpenMenuId(null);
-                                  setDrawerReceiptId(row.receipt_id);
-                                }}
-                                className="w-full flex items-center gap-2 rounded-[10px] px-3 py-2 text-ink hover:bg-soft"
-                              >
-                                <Eye className="h-4 w-4 text-muted" aria-hidden="true" />
-                                Quick preview
-                              </button>
-                              <Link
-                                to={`/receipts/${row.receipt_id}`}
-                                role="menuitem"
-                                className="w-full flex items-center gap-2 rounded-[10px] px-3 py-2 text-ink hover:bg-soft"
-                              >
-                                <ExternalLink className="h-4 w-4 text-muted" aria-hidden="true" />
-                                View details
-                              </Link>
-                              {row.originalDuplicateId && (
-                                <Link
-                                  to={`/receipts/${row.originalDuplicateId}`}
-                                  role="menuitem"
-                                  className="w-full flex items-center gap-2 rounded-[10px] px-3 py-2 text-ink hover:bg-soft"
-                                >
-                                  <ExternalLink
-                                    className="h-4 w-4 text-primary dark:text-active-nav-text"
-                                    aria-hidden="true"
-                                  />
-                                  Open original
-                                </Link>
-                              )}
-                              {isUserReviewed && (
-                                <button
-                                  type="button"
-                                  role="menuitem"
-                                  onClick={() => handleRestoreAutoDecision(row)}
-                                  className="w-full flex items-center gap-2 rounded-[10px] px-3 py-2 text-ink hover:bg-soft"
-                                >
-                                  <RotateCcw className="h-4 w-4 text-muted" aria-hidden="true" />
-                                  Restore auto decision
-                                </button>
-                              )}
-                              <div className="my-1 border-t border-line" />
-                              <button
-                                type="button"
-                                role="menuitem"
-                                disabled={deletingId === row.receipt_id}
-                                onClick={() => handleDeleteReceipt(row)}
-                                className="w-full flex items-center gap-2 rounded-[10px] px-3 py-2 text-[var(--danger-text)] hover:bg-[var(--danger-bg)]/60 disabled:opacity-50"
-                              >
-                                <Trash2 className="h-4 w-4" aria-hidden="true" />
-                                {deletingId === row.receipt_id ? 'Deleting...' : 'Delete receipt'}
-                              </button>
-
-                            </div>
-                          )}
                         </td>
                       </tr>
                     );
@@ -1365,6 +1395,80 @@ export default function ReceiptsPage() {
         }}
       />
 
+      {/* Unclipped Row Action Menu */}
+      {openMenu?.row && (
+        <div
+          data-row-menu
+          role="menu"
+          style={{
+            position: 'fixed',
+            left: `${openMenu.left}px`,
+            ...(openMenu.top !== undefined ? { top: `${openMenu.top}px` } : {}),
+            ...(openMenu.bottom !== undefined ? { bottom: `${openMenu.bottom}px` } : {}),
+          }}
+          className="w-52 rounded-[14px] border border-line bg-card p-1.5 shadow-xl z-50 text-left text-[13px]"
+        >
+          <button
+            type="button"
+            role="menuitem"
+            onClick={() => {
+              const targetId = openMenu.row.receipt_id;
+              setOpenMenu(null);
+              setDrawerReceiptId(targetId);
+            }}
+            className="w-full flex items-center gap-2 rounded-[10px] px-3 py-2 text-ink hover:bg-soft"
+          >
+            <Eye className="h-4 w-4 text-muted" aria-hidden="true" />
+            Quick preview
+          </button>
+          <Link
+            to={`/receipts/${openMenu.row.receipt_id}`}
+            role="menuitem"
+            onClick={() => setOpenMenu(null)}
+            className="w-full flex items-center gap-2 rounded-[10px] px-3 py-2 text-ink hover:bg-soft"
+          >
+            <ExternalLink className="h-4 w-4 text-muted" aria-hidden="true" />
+            View details
+          </Link>
+          {openMenu.row.originalDuplicateId && (
+            <Link
+              to={`/receipts/${openMenu.row.originalDuplicateId}`}
+              role="menuitem"
+              onClick={() => setOpenMenu(null)}
+              className="w-full flex items-center gap-2 rounded-[10px] px-3 py-2 text-ink hover:bg-soft"
+            >
+              <ExternalLink
+                className="h-4 w-4 text-primary dark:text-active-nav-text"
+                aria-hidden="true"
+              />
+              Open original
+            </Link>
+          )}
+          {openMenu.row.decisionInfo?.decisionSource === 'user' && (
+            <button
+              type="button"
+              role="menuitem"
+              onClick={() => handleRestoreAutoDecision(openMenu.row)}
+              className="w-full flex items-center gap-2 rounded-[10px] px-3 py-2 text-ink hover:bg-soft"
+            >
+              <RotateCcw className="h-4 w-4 text-muted" aria-hidden="true" />
+              Restore auto decision
+            </button>
+          )}
+          <div className="my-1 border-t border-line" />
+          <button
+            type="button"
+            role="menuitem"
+            disabled={deletingId === openMenu.row.receipt_id}
+            onClick={() => requestDeleteReceipt(openMenu.row)}
+            className="w-full flex items-center gap-2 rounded-[10px] px-3 py-2 text-[var(--danger-text)] hover:bg-[var(--danger-bg)]/60 disabled:opacity-50"
+          >
+            <Trash2 className="h-4 w-4" aria-hidden="true" />
+            {deletingId === openMenu.row.receipt_id ? 'Deleting...' : 'Delete receipt'}
+          </button>
+        </div>
+      )}
+
       {/* Bulk Confirmation Dialog */}
       <BulkDecisionModal
         open={bulkModal.open}
@@ -1374,6 +1478,18 @@ export default function ReceiptsPage() {
         submitting={bulkSubmitting}
         onCancel={() => setBulkModal((prev) => ({ ...prev, open: false }))}
         onConfirm={handleBulkConfirm}
+      />
+
+      {/* Delete Confirmation Dialog */}
+      <ConfirmDeleteDialog
+        open={Boolean(deleteTarget)}
+        receiptLabel={deleteTarget?.label || ''}
+        count={deleteTarget?.ids?.length || 1}
+        submitting={Boolean(deletingId)}
+        onCancel={() => {
+          if (!deletingId) setDeleteTarget(null);
+        }}
+        onConfirm={handleConfirmDeleteReceipt}
       />
     </AppShell>
   );

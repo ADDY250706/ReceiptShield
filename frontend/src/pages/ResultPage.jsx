@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from 'react';
-import { Link, useParams } from 'react-router-dom';
+import { Link, useNavigate, useParams } from 'react-router-dom';
 import {
   AlertTriangle,
   Check,
@@ -10,6 +10,7 @@ import {
   Loader2,
   RotateCcw,
   ShieldAlert,
+  Trash2,
 } from 'lucide-react';
 import AppShell from '../components/AppShell';
 import StatusPill from '../components/StatusPill';
@@ -21,8 +22,10 @@ import ReceiptPreview from '../components/ReceiptPreview';
 import ErrorBanner from '../components/ErrorBanner';
 import DuplicateCompareCard from '../components/DuplicateCompareCard';
 import DuplicateDecisionModal from '../components/DuplicateDecisionModal';
+import ConfirmDeleteDialog from '../components/ConfirmDeleteDialog';
 import {
   confirmReceiptCurrency,
+  deleteReceipt,
   downloadAuditReport,
   getReceipt,
   submitDuplicateDecision,
@@ -100,6 +103,7 @@ function DuplicateRow({ label, entry }) {
 
 export default function ResultPage() {
   const { id } = useParams();
+  const navigate = useNavigate();
   const { user } = useAuth();
   const { showToast } = useToast();
   const [data, setData] = useState(null);
@@ -130,6 +134,8 @@ export default function ResultPage() {
   const [dupActionLoading, setDupActionLoading] = useState(null);
   const [dupActionError, setDupActionError] = useState('');
   const [dupModalError, setDupModalError] = useState('');
+  const [deleteConfirmOpen, setDeleteConfirmOpen] = useState(false);
+  const [deleting, setDeleting] = useState(false);
 
   const loadReceipt = useCallback(async () => {
     setLoading(true);
@@ -205,6 +211,21 @@ export default function ResultPage() {
       showToast('Could not generate the audit report right now.', 'error');
     } finally {
       setDownloading(false);
+    }
+  }
+
+  async function handleConfirmDelete() {
+    if (!data?.receipt_id || deleting) return;
+    setDeleting(true);
+    try {
+      await deleteReceipt(data.receipt_id);
+      setDeleteConfirmOpen(false);
+      showToast('Receipt deleted.');
+      navigate('/receipts', { replace: true });
+    } catch (err) {
+      showToast(err?.message || 'Failed to delete receipt.', 'error');
+    } finally {
+      setDeleting(false);
     }
   }
 
@@ -721,12 +742,22 @@ export default function ResultPage() {
 
       <button
         type="button"
-        disabled={downloading}
+        disabled={downloading || deleting}
         onClick={handleDownloadReport}
         className="rs-btn-secondary shrink-0"
       >
         <Download className="h-4 w-4" aria-hidden="true" />
         {downloading ? 'Preparing report...' : 'Download report'}
+      </button>
+
+      <button
+        type="button"
+        disabled={deleting}
+        onClick={() => setDeleteConfirmOpen(true)}
+        className="inline-flex items-center gap-1.5 rounded-[12px] border border-[var(--danger-border)] bg-card text-[var(--danger-text)] hover:bg-[var(--danger-bg)] disabled:opacity-50 px-3.5 py-2 text-[13px] font-semibold shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary"
+      >
+        <Trash2 className="h-4 w-4" aria-hidden="true" />
+        Delete
       </button>
     </div>
   );
@@ -1355,6 +1386,16 @@ export default function ResultPage() {
           setDupModalState({ open: false, mode: 'confirm_duplicate', match: null });
         }}
         onSubmit={handleDuplicateDecisionSubmit}
+      />
+
+      <ConfirmDeleteDialog
+        open={deleteConfirmOpen}
+        receiptLabel={titleText !== 'Receipt details' ? titleText : data?.receipt_id || ''}
+        submitting={deleting}
+        onCancel={() => {
+          if (!deleting) setDeleteConfirmOpen(false);
+        }}
+        onConfirm={handleConfirmDelete}
       />
     </AppShell>
   );
