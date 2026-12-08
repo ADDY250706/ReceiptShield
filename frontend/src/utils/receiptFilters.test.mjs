@@ -7,7 +7,9 @@ import {
   DEFAULT_RECEIPTS_FILTERS,
   extractRowFlags,
   formatDurationSeconds,
+  loadSavedViews,
   parseReceiptsQueryParams,
+  saveNamedView,
   serializeReceiptsQueryParams,
 } from './receiptFilters.js';
 
@@ -79,4 +81,30 @@ test('extractRowFlags excludes non-flag clean_pass/shadow_mode and counts active
     currency_needs_review: true,
   });
   assert.equal(flagged.count, 4);
+});
+
+test('parseReceiptsQueryParams and saved views ignore deprecated deleted status', () => {
+  const parsed = parseReceiptsQueryParams('status=deleted&q=test');
+  assert.equal(parsed.status, 'all');
+  assert.equal(parsed.q, 'test');
+
+  const store = new Map();
+  const mockStorage = {
+    getItem: (k) => store.get(k) ?? null,
+    setItem: (k, v) => store.set(k, v),
+  };
+  store.set(
+    'receiptshield_saved_views_v1',
+    JSON.stringify([
+      { id: 'v1', name: 'Old Trash', filters: { status: 'deleted', q: 'chai' } },
+    ])
+  );
+  const loaded = loadSavedViews(mockStorage);
+  assert.equal(loaded[0].filters.status, 'all');
+  assert.equal(loaded[0].filters.q, 'chai');
+
+  const afterSave = saveNamedView('Trash View', { status: 'deleted', q: 'abc' }, mockStorage);
+  const saved = afterSave.find((v) => v.name === 'Trash View');
+  assert.equal(saved.filters.status, 'all');
+  assert.equal(saved.filters.q, 'abc');
 });

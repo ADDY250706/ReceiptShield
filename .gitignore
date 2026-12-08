@@ -11,8 +11,11 @@ venv/
 
 # Local databases
 storage/*.db
+storage/*.db-*
 storage/*.sqlite
 storage/*.sqlite3
+backups/
+.pytest_cache/
 
 # Uploaded receipts
 storage/originals/*

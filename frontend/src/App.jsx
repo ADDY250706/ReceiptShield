@@ -8,6 +8,7 @@ import DashboardPage from './pages/DashboardPage';
 import ReceiptsPage from './pages/ReceiptsPage';
 import FlaggedPage from './pages/FlaggedPage';
 import ReportsPage from './pages/ReportsPage';
+import RecentlyDeletedPage from './pages/RecentlyDeletedPage';
 import SettingsPage from './pages/SettingsPage';
 import PrivacyPage from './pages/PrivacyPage';
 import TermsPage from './pages/TermsPage';
@@ -64,6 +65,14 @@ export default function App() {
         element={
           <ProtectedRoute>
             <ReportsPage />
+          </ProtectedRoute>
+        }
+      />
+      <Route
+        path="/deleted"
+        element={
+          <ProtectedRoute>
+            <RecentlyDeletedPage />
           </ProtectedRoute>
         }
       />

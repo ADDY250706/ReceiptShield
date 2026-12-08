@@ -181,19 +181,31 @@ def generate_audit_report(result: dict) -> bytes:
     # Duplicate checks
     story.append(Paragraph("Duplicate Detection", section_style))
 
-    duplicate_rows = [["Method", "Status"]]
+    duplicate_rows = [["Method", "Status", "Details"]]
 
     for method, details in duplicates.items():
         if isinstance(details, dict):
+            status_txt = safe_text(details.get("status"))
+            detail_parts = []
+            if details.get("permanently_deleted"):
+                short_id = f"#{str(details.get('matched_receipt_id') or '')[:6]}" if details.get("matched_receipt_id") else ""
+                detail_parts.append(
+                    f"Matched receipt: permanently deleted {short_id}".strip()
+                )
+                if details.get("deleted_at"):
+                    detail_parts.append(f"Deleted at: {details.get('deleted_at')}")
+            elif details.get("matched_receipt_id"):
+                detail_parts.append(f"Matched receipt: #{str(details.get('matched_receipt_id'))[:6]}")
             duplicate_rows.append([
                 safe_text(method.replace("_", " ").title()),
-                safe_text(details.get("status"))
+                status_txt,
+                safe_text("; ".join(detail_parts) or "-"),
             ])
 
     if len(duplicate_rows) == 1:
-        duplicate_rows.append(["No duplicate checks available", "-"])
+        duplicate_rows.append(["No duplicate checks available", "-", "-"])
 
-    duplicate_table = Table(duplicate_rows, colWidths=[80 * mm, 80 * mm])
+    duplicate_table = Table(duplicate_rows, colWidths=[45 * mm, 35 * mm, 80 * mm])
     duplicate_table.setStyle(TableStyle([
         ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#263445")),
         ("TEXTCOLOR", (0, 0), (-1, 0), colors.white),

@@ -1,8 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
 import {
   compareSummaryFields,
+  formatReasonText,
   formatShortReceiptId,
+  getUnifiedDuplicateView,
   isMissingDuplicateEndpointError,
   normalizeDuplicateInfo,
 } from './duplicateHelpers.js';
@@ -150,9 +153,152 @@ test('compareSummaryFields highlights only fields that differ', () => {
   });
 });
 
+test('normalizeDuplicateInfo preserves matched_receipt_deleted flag', () => {
+  const info = normalizeDuplicateInfo({
+    receipt_id: 'r-new',
+    receipt: {
+      duplicate: {
+        status: 'unresolved',
+        matches: [
+          {
+            matched_receipt_id: 'r-trashed',
+            matched_receipt_deleted: true,
+            match_type: 'exact_file',
+            similarity: 1.0,
+            summary: {
+              merchant: 'Old Receipt',
+              deleted: true,
+              days_left: 29,
+              image_url: null,
+            },
+          },
+        ],
+      },
+    },
+  });
+  assert.equal(info.isUnresolved, true);
+  assert.equal(info.matches[0].matchedReceiptDeleted, true);
+  assert.equal(info.matches[0].summary.deleted, true);
+  assert.equal(info.matches[0].summary.days_left, 29);
+});
+
 test('isMissingDuplicateEndpointError identifies 404 and 405 missing endpoints', () => {
   assert.equal(isMissingDuplicateEndpointError({ status: 404 }), true);
   assert.equal(isMissingDuplicateEndpointError({ status: 405 }), true);
   assert.equal(isMissingDuplicateEndpointError({ code: 'NOT_FOUND' }), true);
   assert.equal(isMissingDuplicateEndpointError({ status: 409 }), false);
+});
+
+test('normalizeDuplicateInfo surfaces exactFileHistory and visualDeletedNote without blocking', () => {
+  const info = normalizeDuplicateInfo({
+    receipt_id: 'r-reupload',
+    verification: {
+      duplicate: {
+        exact_file: { status: 'CLEAR', matched_receipt_id: null },
+        exact_file_history: {
+          status: 'MATCH',
+          permanently_deleted: true,
+          message: 'This exact file was uploaded before and permanently deleted on 08 Dec 2026, 04:42.',
+        },
+        visual_similarity: {
+          status: 'POTENTIAL_MATCH',
+          permanently_deleted: true,
+        },
+        transaction: { status: 'CLEAR', matched_receipt_id: null },
+      },
+    },
+  });
+  assert.ok(info.exactFileHistory);
+  assert.equal(info.exactFileHistory.status, 'MATCH');
+  assert.equal(info.visualDeletedNote, true);
+  assert.equal(info.isUnresolved, false);
+});
+
+test('getUnifiedDuplicateView keeps Duplicate matches, checklist, and breakdown consistent for permanently deleted matches', () => {
+  const view = getUnifiedDuplicateView({
+    receipt_id: 'r-auto-rej',
+    duplicate_of: '33e9dc2304ee427dbd8f1e4c8fc46d3e',
+    duplicate_decision: 'duplicate',
+    final_decision: 'rejected',
+    system_decision: 'rejected',
+    decision_source: 'system',
+    receipt: {
+      duplicate: {
+        status: 'duplicate',
+        decision: 'duplicate',
+        original_id: '33e9dc2304ee427dbd8f1e4c8fc46d3e',
+        matches: [
+          {
+            matched_receipt_id: '33e9dc2304ee427dbd8f1e4c8fc46d3e',
+            matched_receipt_deleted: false,
+            permanently_deleted: true,
+            deleted_at: '2026-12-08T05:26:00Z',
+            match_type: 'exact_file',
+            similarity: 1.0,
+            summary: {
+              merchant: 'GARAM DHARAM',
+              permanently_deleted: true,
+              deleted_at: '2026-12-08T05:26:00Z',
+            },
+          },
+        ],
+      },
+    },
+    verification: {
+      duplicate: {
+        exact_file: {
+          status: 'MATCH',
+          matched_receipt_id: '33e9dc2304ee427dbd8f1e4c8fc46d3e',
+          permanently_deleted: true,
+          deleted_at: '2026-12-08T05:26:00Z',
+        },
+        visual_similarity: { status: 'CLEAR' },
+        transaction: { status: 'CLEAR' },
+      },
+    },
+  });
+
+  assert.equal(view.dupInfo.isConfirmedDuplicate, true);
+  assert.equal(view.dupInfo.matches.length, 1);
+  assert.equal(view.dupInfo.matches[0].permanentlyDeleted, true);
+  assert.equal(view.checklistBadge.label, 'Match found');
+  assert.equal(view.checklistBadge.tone, 'red');
+  const exactRow = view.breakdownRows.find((r) => r.key === 'exact_file');
+  assert.equal(exactRow.badge.label, 'Match found');
+  assert.equal(exactRow.badge.tone, 'red');
+  assert.ok(exactRow.detailText.startsWith('Match found: permanently deleted receipt'));
+  assert.equal(exactRow.shortId, '#33e9dc');
+  assert.equal(exactRow.permanentlyDeleted, true);
+});
+
+test('formatReasonText formats UTC permanently-deleted timestamps in local time without UTC label', () => {
+  const out = formatReasonText({
+    key: 'PREVIOUSLY_DELETED_DUPLICATE',
+    reason: 'Rejected: this exact file was uploaded before and permanently deleted on 2026-12-08 05:26 UTC.',
+    deleted_at: '2026-12-08T05:26:00Z',
+  });
+  assert.ok(out.startsWith('Rejected: this exact file was uploaded before and permanently deleted on '));
+  assert.ok(!out.includes('UTC'));
+  assert.ok(out.includes('2026'));
+});
+
+test('ResultPage places Delete inside More actions menu and hides Approve/Reject when rejected', () => {
+  const src = fs.readFileSync(
+    new URL('../pages/ResultPage.jsx', import.meta.url),
+    'utf8'
+  );
+  const actionsStart = src.indexOf('const headerActions =');
+  const actionsEnd = src.indexOf('return (', actionsStart);
+  const block = src.slice(actionsStart, actionsEnd);
+  assert.ok(block.includes('aria-label="More actions"'));
+  assert.ok(block.includes('role="menu"'));
+  assert.ok(block.includes('role="menuitem"'));
+  // Ensure Delete only appears inside the More actions menu
+  const menuIdx = block.indexOf('role="menu"');
+  const deleteMatch = /\bDelete\b/.exec(block);
+  assert.ok(menuIdx !== -1 && deleteMatch && deleteMatch.index > menuIdx);
+  // Approve/Reject only rendered under needs_review; rejected shows Review anyway
+  assert.ok(block.includes("decisionInfo.finalDecision === 'needs_review'"));
+  assert.ok(block.includes("decisionInfo.finalDecision === 'rejected'"));
+  assert.ok(block.includes('Review anyway'));
 });

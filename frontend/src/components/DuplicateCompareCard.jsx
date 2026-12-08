@@ -12,6 +12,7 @@ import {
 import StatusPill from './StatusPill';
 import { CheckedOnCell, ReceiptDateCell } from './ReceiptDates';
 import { fetchReceiptFileBlobUrl } from '../services/api';
+import { formatCheckedTimestamp } from '../utils/formatDate';
 import { formatMoney } from '../utils/formatters';
 import {
   compareSummaryFields,
@@ -106,8 +107,11 @@ export default function DuplicateCompareCard({
   onOpenConfirmDuplicate,
   onOpenNotDuplicate,
   onUndoDuplicate,
+  onRestoreDeletedMatch,
+  restoringMatchId = null,
   actionLoading = null, // 'confirm' | 'dismiss' | 'undo' | null
   actionError = '',
+  hideUndo = false,
 }) {
   const matches = duplicateInfo?.matches || [];
   const defaultId = duplicateInfo?.originalId || matches[0]?.matched_receipt_id || '';
@@ -168,7 +172,39 @@ export default function DuplicateCompareCard({
           )}
         </div>
 
-        {activeMatch && (
+        {activeMatch && activeMatch.permanentlyDeleted ? (
+          <StatusPill
+            label={`Matched receipt: permanently deleted (${formatShortReceiptId(activeMatch.matched_receipt_id)})`}
+            tone="red"
+            showIcon
+          />
+        ) : activeMatch && activeMatch.matchedReceiptDeleted ? (
+          <div className="flex items-center gap-2 flex-wrap">
+            <StatusPill label="Matches a deleted receipt" tone="amber" showIcon />
+            <Link
+              to={`/receipts/${activeMatch.matched_receipt_id}`}
+              className="inline-flex items-center gap-1 text-[12px] font-semibold text-primary dark:text-active-nav-text hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary rounded"
+            >
+              View ({formatShortReceiptId(activeMatch.matched_receipt_id)})
+              <ExternalLink className="h-3.5 w-3.5" aria-hidden="true" />
+            </Link>
+            {onRestoreDeletedMatch && (
+              <button
+                type="button"
+                disabled={restoringMatchId === activeMatch.matched_receipt_id}
+                onClick={() => onRestoreDeletedMatch(activeMatch.matched_receipt_id)}
+                className="rs-btn-secondary !py-1 !px-2.5 text-[12px]"
+              >
+                {restoringMatchId === activeMatch.matched_receipt_id ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+                ) : (
+                  <RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />
+                )}
+                Restore
+              </button>
+            )}
+          </div>
+        ) : activeMatch ? (
           <Link
             to={`/receipts/${activeMatch.matched_receipt_id}`}
             className="inline-flex items-center gap-1.5 text-[12px] font-semibold text-primary dark:text-active-nav-text hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary rounded"
@@ -176,7 +212,7 @@ export default function DuplicateCompareCard({
             View original ({formatShortReceiptId(activeMatch.matched_receipt_id)})
             <ExternalLink className="h-3.5 w-3.5" aria-hidden="true" />
           </Link>
-        )}
+        ) : null}
       </div>
 
       {matches.length > 1 && duplicateInfo.isUnresolved && (
@@ -224,10 +260,13 @@ export default function DuplicateCompareCard({
               />
               <div className="min-w-0">
                 <span className="inline-flex items-center rounded-full bg-soft px-2 py-0.5 text-[11px] font-semibold text-muted">
-                  Original {matches[0]?.matched_receipt_id === originalSummary.receipt_id ? '(earliest upload)' : ''}
+                  {activeMatch.permanentlyDeleted
+                    ? 'Permanently deleted receipt'
+                    : `Original ${matches[0]?.matched_receipt_id === originalSummary.receipt_id ? '(earliest upload)' : ''}`}
                 </span>
                 <p className="mt-1 text-[13px] font-bold text-ink truncate">
-                  {originalSummary.merchant || 'Not found'}
+                  {originalSummary.merchant ||
+                    (activeMatch.permanentlyDeleted ? 'Matched receipt: permanently deleted' : 'Not found')}
                 </p>
                 <p className="text-[11px] font-mono text-muted">
                   {formatShortReceiptId(originalSummary.receipt_id)}
@@ -238,29 +277,44 @@ export default function DuplicateCompareCard({
               <CompareFieldRow
                 label="Merchant"
                 value={originalSummary.merchant}
-                differs={diffs.merchant}
+                differs={!activeMatch.permanentlyDeleted && diffs.merchant}
               />
-              <CompareFieldRow
-                label="Receipt date"
-                value={<ReceiptDateCell item={{ raw_receipt_date: originalSummary.date }} />}
-                differs={diffs.date}
-              />
+              {!activeMatch.permanentlyDeleted && (
+                <CompareFieldRow
+                  label="Receipt date"
+                  value={<ReceiptDateCell item={{ raw_receipt_date: originalSummary.date }} />}
+                  differs={diffs.date}
+                />
+              )}
               <CompareFieldRow
                 label="Amount"
                 value={formatAmt(originalSummary)}
-                differs={diffs.amount}
+                differs={!activeMatch.permanentlyDeleted && diffs.amount}
               />
-              <CompareFieldRow
-                label="Invoice no."
-                value={originalSummary.invoice_number}
-                differs={diffs.invoice_number}
-                mono
-              />
-              <CompareFieldRow
-                label="Checked on"
-                value={<CheckedOnCell item={{ checked_at: originalSummary.uploaded_at }} />}
-                differs={diffs.uploaded_at}
-              />
+              {!activeMatch.permanentlyDeleted && (
+                <CompareFieldRow
+                  label="Invoice no."
+                  value={originalSummary.invoice_number}
+                  differs={diffs.invoice_number}
+                  mono
+                />
+              )}
+              {activeMatch.permanentlyDeleted ? (
+                <CompareFieldRow
+                  label="Deleted on"
+                  value={
+                    activeMatch.deletedAt
+                      ? formatCheckedTimestamp(activeMatch.deletedAt).label
+                      : 'Permanently deleted'
+                  }
+                />
+              ) : (
+                <CompareFieldRow
+                  label="Checked on"
+                  value={<CheckedOnCell item={{ checked_at: originalSummary.uploaded_at }} />}
+                  differs={diffs.uploaded_at}
+                />
+              )}
             </div>
           </div>
 
@@ -363,7 +417,7 @@ export default function DuplicateCompareCard({
         </div>
       )}
 
-      {(duplicateInfo.isConfirmedDuplicate || duplicateInfo.isNotDuplicate) && onUndoDuplicate && (
+      {(duplicateInfo.isConfirmedDuplicate || duplicateInfo.isNotDuplicate) && !hideUndo && onUndoDuplicate && (
         <div className="flex items-center justify-between gap-2 flex-wrap pt-1">
           <span className="inline-flex items-center gap-1.5 text-[12px] text-muted">
             <ShieldAlert className="h-3.5 w-3.5" aria-hidden="true" />

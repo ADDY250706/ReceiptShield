@@ -1,5 +1,44 @@
+import { formatCheckedTimestamp } from './formatDate.js';
 import { formatReceiptDate, getFieldInfo } from './formatters.js';
 import { normalizeCurrencyCode } from './formatMoney.js';
+
+export function formatLocalDateTimeLabel(rawTs) {
+  if (!rawTs) return '';
+  const formatted = formatCheckedTimestamp(rawTs);
+  return formatted?.label && formatted.label !== 'Not checked' ? formatted.label : String(rawTs);
+}
+
+export function formatReasonText(reasonOrObj) {
+  const isObj = reasonOrObj && typeof reasonOrObj === 'object';
+  const raw = String(isObj ? reasonOrObj.reason || '' : reasonOrObj || '').trim();
+  const key = isObj ? String(reasonOrObj.key || '').trim() : '';
+  let ts = isObj ? reasonOrObj.deleted_at || null : null;
+
+  if (!ts && raw) {
+    const m = raw.match(/(\d{4}-\d{2}-\d{2})\s+(\d{2}:\d{2})(?::\d{2})?\s*UTC/i);
+    if (m) {
+      ts = `${m[1]}T${m[2]}:00Z`;
+    }
+  }
+
+  const localTs = ts ? formatLocalDateTimeLabel(ts) : '';
+  if (key === 'PREVIOUSLY_DELETED_DUPLICATE' || raw.toLowerCase().startsWith('rejected:')) {
+    if (localTs) {
+      return `Rejected: this exact file was uploaded before and permanently deleted on ${localTs}.`;
+    }
+    return raw || 'Rejected: this exact file was uploaded before and permanently deleted.';
+  }
+  if (
+    key === 'previously_uploaded_deleted' ||
+    raw.toLowerCase().includes('permanently deleted on')
+  ) {
+    if (localTs) {
+      return `This exact file was uploaded before and permanently deleted on ${localTs}.`;
+    }
+    return raw;
+  }
+  return raw;
+}
 
 const MATCH_TYPE_LABELS = {
   exact_file: 'Exact file',
@@ -94,6 +133,10 @@ function normalizeMatchEntry(rawMatch, receiptsById) {
   const fallbackSummary = getDisplayReceiptSummary(linkedRecord);
   const rawSummary = rawMatch.summary && typeof rawMatch.summary === 'object' ? rawMatch.summary : {};
 
+  const isPermDeleted = Boolean(rawMatch.permanently_deleted || rawSummary.permanently_deleted);
+  const deletedAt = rawMatch.deleted_at || rawSummary.deleted_at || null;
+  const isTrashDeleted = !isPermDeleted && Boolean(rawMatch.matched_receipt_deleted || rawSummary.deleted);
+
   const summary = {
     receipt_id: matchedId,
     merchant: rawSummary.merchant ?? fallbackSummary.merchant ?? '',
@@ -110,16 +153,23 @@ function normalizeMatchEntry(rawMatch, receiptsById) {
       rawMatch.matched_at ||
       fallbackSummary.uploaded_at ||
       '',
-    image_url: rawSummary.image_url || fallbackSummary.image_url || null,
+    deleted: isTrashDeleted,
+    permanently_deleted: isPermDeleted,
+    deleted_at: deletedAt,
+    days_left: rawSummary.days_left ?? null,
+    image_url: isPermDeleted || isTrashDeleted ? null : (rawSummary.image_url || fallbackSummary.image_url || null),
   };
 
   return {
     matched_receipt_id: matchedId,
+    matchedReceiptDeleted: isTrashDeleted,
+    permanentlyDeleted: isPermDeleted,
+    deletedAt,
     match_type: matchType,
     matchTypeLabel: getMatchTypeLabel(matchType),
     similarity: rawMatch.similarity ?? null,
     similarityPct: formatSimilarityPercent(rawMatch.similarity, matchType),
-    matched_at: rawMatch.matched_at || summary.uploaded_at || '',
+    matched_at: rawMatch.matched_at || summary.uploaded_at || deletedAt || '',
     summary,
   };
 }
@@ -137,6 +187,8 @@ export function normalizeDuplicateInfo(item, receiptsById = null) {
       shortOriginalId: null,
       note: null,
       matches: [],
+      exactFileHistory: null,
+      visualDeletedNote: false,
       isUnresolved: false,
       isConfirmedDuplicate: false,
       isNotDuplicate: false,
@@ -155,16 +207,33 @@ export function normalizeDuplicateInfo(item, receiptsById = null) {
       ? item.verification.duplicate
       : null;
 
+  const exactFileHistory =
+    legacyDup?.exact_file_history?.status === 'MATCH'
+      ? legacyDup.exact_file_history
+      : dupContract?.exact_file_history?.status === 'MATCH'
+      ? dupContract.exact_file_history
+      : null;
+  const visualDeletedNote = Boolean(
+    legacyDup?.visual_similarity?.permanently_deleted &&
+      (legacyDup?.visual_similarity?.status === 'MATCH' ||
+        legacyDup?.visual_similarity?.status === 'POTENTIAL_MATCH')
+  );
+
   const matches = [];
+  const seenKeys = new Set();
   if (Array.isArray(dupContract?.matches)) {
     dupContract.matches.forEach((m) => {
       const normalized = normalizeMatchEntry(m, receiptsById);
-      if (normalized) matches.push(normalized);
+      if (normalized) {
+        seenKeys.add(`${normalized.match_type}:${normalized.matched_receipt_id}`);
+        matches.push(normalized);
+      }
     });
-  } else if (legacyDup) {
-    const seenKeys = new Set();
+  }
+  if (legacyDup) {
     [
       ['exact_file', legacyDup.exact_file],
+      ['exact_file', legacyDup.exact_file_history],
       ['same_transaction', legacyDup.transaction],
       ['visual', legacyDup.visual_similarity],
     ].forEach(([matchType, entry]) => {
@@ -178,10 +247,19 @@ export function normalizeDuplicateInfo(item, receiptsById = null) {
       const normalized = normalizeMatchEntry(
         {
           matched_receipt_id: matchedId,
+          matched_receipt_deleted: Boolean(entry.matched_receipt_deleted),
+          permanently_deleted: Boolean(entry.permanently_deleted),
+          deleted_at: entry.deleted_at || null,
           match_type: matchType,
           similarity: entry.similarity ?? (matchType === 'exact_file' ? 1.0 : null),
-          matched_at: entry.matched_at || '',
-          summary: entry.summary || null,
+          matched_at: entry.matched_at || entry.deleted_at || '',
+          summary: entry.summary || (entry.merchant_name || entry.amount !== undefined ? {
+            merchant: entry.merchant_name,
+            total: entry.amount,
+            currency: entry.currency,
+            permanently_deleted: Boolean(entry.permanently_deleted),
+            deleted_at: entry.deleted_at || null,
+          } : null),
         },
         receiptsById
       );
@@ -237,6 +315,8 @@ export function normalizeDuplicateInfo(item, receiptsById = null) {
     note: dupContract?.note || null,
     decidedAt: dupContract?.decided_at || null,
     matches,
+    exactFileHistory,
+    visualDeletedNote,
     isUnresolved,
     isConfirmedDuplicate,
     isNotDuplicate,
@@ -296,13 +376,157 @@ export function isMissingDuplicateEndpointError(err) {
 
 export function formatUploadTimestamp(ts) {
   if (!ts) return 'Not available';
-  const d = new Date(ts);
-  if (Number.isNaN(d.getTime())) return String(ts);
-  return d.toLocaleString('en-GB', {
-    day: '2-digit',
-    month: 'short',
-    year: 'numeric',
-    hour: '2-digit',
-    minute: '2-digit',
-  });
+  const label = formatLocalDateTimeLabel(ts);
+  return label || String(ts);
+}
+
+/**
+ * Derive a single, contradiction-free duplicate state for:
+ * 1) Verification checklist ("Duplicate check")
+ * 2) Duplicate matches compare card
+ * 3) Duplicate checks breakdown ("Exact file", "Visually similar", "Same transaction")
+ */
+export function getUnifiedDuplicateView(item, receiptsById = null) {
+  const dupInfo = normalizeDuplicateInfo(item, receiptsById);
+  const verDup = item?.verification?.duplicate || {};
+  const matches = dupInfo.matches || [];
+
+  const exactMatch =
+    matches.find((m) => m.match_type === 'exact_file') ||
+    (dupInfo.isConfirmedDuplicate && dupInfo.originalId && !matches.length
+      ? {
+          matched_receipt_id: dupInfo.originalId,
+          match_type: 'exact_file',
+          permanentlyDeleted: Boolean(
+            verDup.exact_file?.permanently_deleted || verDup.exact_file_history?.permanently_deleted
+          ),
+          matchedReceiptDeleted: Boolean(verDup.exact_file?.matched_receipt_deleted),
+          deletedAt: verDup.exact_file?.deleted_at || verDup.exact_file_history?.deleted_at || null,
+        }
+      : null);
+  const visualMatch = matches.find((m) => m.match_type === 'visual') || null;
+  const txMatch = matches.find((m) => m.match_type === 'same_transaction') || null;
+
+  const hasPermDeletedExact = Boolean(exactMatch?.permanentlyDeleted || dupInfo.exactFileHistory);
+  const permDeletedAt =
+    exactMatch?.deletedAt || dupInfo.exactFileHistory?.deleted_at || verDup.exact_file?.deleted_at || null;
+  const localPermDeletedTime = permDeletedAt ? formatLocalDateTimeLabel(permDeletedAt) : '';
+
+  let checklistBadge = { label: 'No matches', tone: 'green' };
+  let checklistExplanation = 'No matching prior submissions detected.';
+  let checklistStatus = 'PASS';
+
+  if (dupInfo.isNotDuplicate) {
+    checklistBadge = { label: 'Dismissed', tone: 'green' };
+    checklistExplanation = 'Duplicate flag dismissed based on reviewer decision.';
+    checklistStatus = 'PASS';
+  } else if (dupInfo.isConfirmedDuplicate || exactMatch) {
+    checklistBadge = { label: 'Match found', tone: 'red' };
+    checklistStatus = 'MATCH';
+    if (hasPermDeletedExact) {
+      checklistExplanation = localPermDeletedTime
+        ? `Exact file matches a permanently deleted receipt (${localPermDeletedTime}).`
+        : 'Exact file matches a permanently deleted receipt.';
+    } else if (exactMatch?.matchedReceiptDeleted) {
+      checklistExplanation = 'Matching receipt exists in Recently deleted.';
+    } else {
+      checklistExplanation = 'Matching receipt already exists in your records.';
+    }
+  } else if (txMatch || visualMatch) {
+    const isRed = Boolean(txMatch);
+    checklistBadge = { label: isRed ? 'Match found' : 'Possible match', tone: isRed ? 'red' : 'amber' };
+    checklistStatus = isRed ? 'MATCH' : 'POTENTIAL_MATCH';
+    if (visualMatch?.permanentlyDeleted) {
+      const visTime = visualMatch.deletedAt ? formatLocalDateTimeLabel(visualMatch.deletedAt) : '';
+      checklistExplanation = visTime
+        ? `Visually similar to a permanently deleted receipt (${visTime}); review before approving.`
+        : 'Visually similar to a permanently deleted receipt; review before approving.';
+    } else {
+      checklistExplanation = isRed
+        ? 'Matching transaction details found in an earlier receipt.'
+        : 'Visually similar receipt found; confirm before approving.';
+    }
+  } else if (
+    verDup.exact_file?.status === 'NOT_CHECKED' &&
+    verDup.visual_similarity?.status === 'NOT_CHECKED' &&
+    verDup.transaction?.status === 'NOT_CHECKED'
+  ) {
+    checklistBadge = { label: 'Not checked', tone: 'neutral' };
+    checklistExplanation = 'Duplicate comparison did not run.';
+    checklistStatus = 'NOT_CHECKED';
+  }
+
+  function buildRow(key, label, matchObj, rawEntry) {
+    if (dupInfo.isNotDuplicate && rawEntry?.status && rawEntry.status !== 'CLEAR' && rawEntry.status !== 'NOT_CHECKED') {
+      return {
+        key,
+        label,
+        badge: { label: 'Dismissed', tone: 'green' },
+        match: null,
+        detailText: 'Marked as not a duplicate.',
+      };
+    }
+    if (matchObj) {
+      const isPerm = Boolean(matchObj.permanentlyDeleted);
+      const isTrash = !isPerm && Boolean(matchObj.matchedReceiptDeleted);
+      const isStrong = key === 'exact_file' || key === 'transaction' || dupInfo.isConfirmedDuplicate;
+      const badge = {
+        label: isStrong ? 'Match found' : 'Possible match',
+        tone: isStrong ? 'red' : 'amber',
+      };
+      const localTs = matchObj.deletedAt ? formatLocalDateTimeLabel(matchObj.deletedAt) : '';
+      let detailText = null;
+      if (isPerm) {
+        detailText = localTs
+          ? `Match found: permanently deleted receipt (${localTs})`
+          : 'Match found: permanently deleted receipt';
+      } else if (isTrash) {
+        detailText = 'Matches a deleted receipt';
+      }
+      return {
+        key,
+        label,
+        badge,
+        match: matchObj,
+        matchedId: matchObj.matched_receipt_id,
+        shortId: formatShortReceiptId(matchObj.matched_receipt_id),
+        matchedReceiptDeleted: isTrash,
+        permanentlyDeleted: isPerm,
+        deletedAt: matchObj.deletedAt || null,
+        detailText,
+      };
+    }
+    const rawStatus = rawEntry?.status || 'NOT_CHECKED';
+    if (rawStatus === 'NOT_CHECKED') {
+      return {
+        key,
+        label,
+        badge: { label: 'Not checked', tone: 'neutral' },
+        match: null,
+        detailText: null,
+      };
+    }
+    return {
+      key,
+      label,
+      badge: { label: 'No match', tone: 'green' },
+      match: null,
+      detailText: null,
+    };
+  }
+
+  const breakdownRows = [
+    buildRow('exact_file', 'Exact file', exactMatch, verDup.exact_file),
+    buildRow('visual_similarity', 'Visually similar', visualMatch, verDup.visual_similarity),
+    buildRow('transaction', 'Same transaction', txMatch, verDup.transaction),
+  ];
+
+  return {
+    dupInfo,
+    checklistStatus,
+    checklistBadge,
+    checklistExplanation,
+    breakdownRows,
+    hasAnyMatch: matches.length > 0 || dupInfo.isConfirmedDuplicate,
+  };
 }

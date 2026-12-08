@@ -131,6 +131,18 @@ export default function DashboardPage() {
       }),
     ]);
 
+    let firstFailure = null;
+    const recordFailure = (res) => {
+      if (res.status === 'rejected' && !isEndpointUnavailable(res.reason) && !firstFailure) {
+        firstFailure = res.reason;
+      }
+    };
+    recordFailure(statsRes);
+    recordFailure(tsRes);
+    recordFailure(flagsRes);
+    recordFailure(recentRes);
+    recordFailure(reviewRes);
+
     if (statsRes.status === 'fulfilled') {
       setStats(statsRes.value);
     } else if (isEndpointUnavailable(statsRes.reason)) {
@@ -138,10 +150,6 @@ export default function DashboardPage() {
       setStatsUnavailable(true);
     } else {
       setStats(null);
-      setError({
-        title: 'Unable to load dashboard',
-        message: 'We could not reach the verification service right now. Please try again.',
-      });
     }
 
     if (tsRes.status === 'fulfilled') {
@@ -174,6 +182,14 @@ export default function DashboardPage() {
       setNeedsReviewQueue(qList.slice(0, 5));
     } else {
       setNeedsReviewQueue([]);
+    }
+
+    if (firstFailure) {
+      const refSuffix = firstFailure?.requestId ? ` (Ref: ${firstFailure.requestId})` : '';
+      setError({
+        title: 'Unable to load dashboard',
+        message: `${firstFailure?.message || 'We could not reach the verification service right now. Please try again.'}${refSuffix}`,
+      });
     }
 
     setLoading(false);
@@ -317,7 +333,9 @@ export default function DashboardPage() {
           <ErrorBanner title={error.title} message={error.message} onRetry={loadDashboard} />
         )}
 
-        {/* 1. Needs your attention panel */}
+        {!(error && !loading && !stats) && (
+          <>
+            {/* 1. Needs your attention panel */}
         <section className="rs-card p-5 sm:p-6" aria-labelledby="attention-heading">
           <div className="flex items-center justify-between gap-3 flex-wrap">
             <div className="flex items-center gap-2">
@@ -791,6 +809,8 @@ export default function DashboardPage() {
             )}
           </section>
         </div>
+          </>
+        )}
       </div>
     </AppShell>
   );

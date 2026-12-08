@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
-import { Link } from 'react-router-dom';
-import { CheckCircle2, ExternalLink, ShieldAlert, X } from 'lucide-react';
-import { getReceipt, submitReceiptDecision } from '../services/api';
+import { Link, useNavigate } from 'react-router-dom';
+import { CheckCircle2, ExternalLink, ShieldAlert, Trash2, X } from 'lucide-react';
+import { deleteReceipt, getReceipt, restoreReceipt, submitReceiptDecision } from '../services/api';
 import { formatMoney, getFieldInfo } from '../utils/formatters';
 import { extractReceiptDecision, getRiskLevelBadge } from '../utils/statusMappings';
 import { extractRowFlags } from '../utils/receiptFilters';
@@ -9,6 +9,7 @@ import ReceiptPreview from './ReceiptPreview';
 import DecisionStatusBadges from './DecisionStatusBadges';
 import { CheckedOnCell, ReceiptDateCell, ReviewedByLine } from './ReceiptDates';
 import StatusPill from './StatusPill';
+import ConfirmDeleteDialog from './ConfirmDeleteDialog';
 import { useAuth } from '../context/AuthContext';
 import { useToast } from '../context/ToastContext';
 
@@ -20,12 +21,15 @@ export default function ReceiptQuickDrawer({
 }) {
   const { user } = useAuth();
   const { showToast } = useToast();
+  const navigate = useNavigate();
   const dialogRef = useRef(null);
   const [detail, setDetail] = useState(null);
   const [loading, setLoading] = useState(false);
   const [note, setNote] = useState('');
   const [pendingAction, setPendingAction] = useState(null); // null | 'approved' | 'rejected'
   const [submitting, setSubmitting] = useState(false);
+  const [deleteOpen, setDeleteOpen] = useState(false);
+  const [deleting, setDeleting] = useState(false);
 
   useEffect(() => {
     const dlg = dialogRef.current;
@@ -151,7 +155,39 @@ export default function ReceiptQuickDrawer({
     }
   }
 
+  async function handleConfirmDelete() {
+    if (!receiptId || deleting) return;
+    const targetId = receiptId;
+    setDeleting(true);
+    try {
+      await deleteReceipt(targetId);
+      setDeleteOpen(false);
+      showToast('Moved to Recently deleted', 'success', {
+        duration: 6000,
+        actionLabel: 'Undo',
+        onAction: async () => {
+          try {
+            await restoreReceipt(targetId);
+            showToast('Restored');
+            onReceiptUpdated?.(null, targetId);
+          } catch (err) {
+            showToast(err?.message || 'Could not restore receipt.', 'error');
+          }
+        },
+        secondaryActionLabel: 'View',
+        onSecondaryAction: () => navigate('/deleted'),
+      });
+      onReceiptUpdated?.(null, targetId);
+      dialogRef.current?.close();
+    } catch (err) {
+      showToast(err?.message || 'Failed to delete receipt.', 'error');
+    } finally {
+      setDeleting(false);
+    }
+  }
+
   return (
+    <>
     <dialog
       ref={dialogRef}
       aria-labelledby="quick-drawer-title"
@@ -324,7 +360,7 @@ export default function ReceiptQuickDrawer({
         <div className="flex items-center gap-2 flex-wrap">
           <button
             type="button"
-            disabled={submitting || dupUnresolved}
+            disabled={submitting || deleting || dupUnresolved}
             title={dupUnresolved ? 'Resolve the duplicate before approving' : undefined}
             onClick={() => {
               const needsNote =
@@ -343,12 +379,22 @@ export default function ReceiptQuickDrawer({
 
           <button
             type="button"
-            disabled={submitting}
+            disabled={submitting || deleting}
             onClick={() => setPendingAction('rejected')}
             className="inline-flex items-center gap-1.5 rounded-[12px] bg-[var(--danger-bg)] text-[var(--danger-text)] hover:opacity-90 disabled:opacity-50 px-3.5 py-2 text-[13px] font-semibold focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary"
           >
             <ShieldAlert className="h-4 w-4" aria-hidden="true" />
             Reject
+          </button>
+
+          <button
+            type="button"
+            disabled={submitting || deleting}
+            onClick={() => setDeleteOpen(true)}
+            className="inline-flex items-center gap-1.5 rounded-[12px] border border-[var(--danger-border)] bg-card text-[var(--danger-text)] hover:bg-[var(--danger-bg)] disabled:opacity-50 px-3.5 py-2 text-[13px] font-semibold focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary"
+          >
+            <Trash2 className="h-4 w-4" aria-hidden="true" />
+            Delete
           </button>
         </div>
 
@@ -371,5 +417,16 @@ export default function ReceiptQuickDrawer({
         </div>
       </div>
     </dialog>
+
+    <ConfirmDeleteDialog
+      open={deleteOpen}
+      receiptLabel={merchant && merchant !== 'Not found' ? merchant : receiptId || ''}
+      submitting={deleting}
+      onCancel={() => {
+        if (!deleting) setDeleteOpen(false);
+      }}
+      onConfirm={handleConfirmDelete}
+    />
+    </>
   );
 }

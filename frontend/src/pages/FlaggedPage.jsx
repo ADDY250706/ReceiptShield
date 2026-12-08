@@ -21,6 +21,7 @@ import DuplicateDecisionModal from '../components/DuplicateDecisionModal';
 import {
   getDashboardStats,
   getReceipts,
+  restoreReceipt,
   submitDuplicateDecision,
   submitReceiptDecision,
   undoDuplicateDecision,
@@ -79,6 +80,7 @@ export default function FlaggedPage() {
   const [dupLoadingAction, setDupLoadingAction] = useState({});
   const [dupErrors, setDupErrors] = useState({});
   const [dupModalError, setDupModalError] = useState('');
+  const [restoringMatchId, setRestoringMatchId] = useState(null);
 
   const loadData = useCallback(async ({ silent = false } = {}) => {
     if (!silent) setLoading(true);
@@ -137,12 +139,19 @@ export default function FlaggedPage() {
 
       const reasonsList =
         decisionInfo.decisionReasons.length > 0
-          ? decisionInfo.decisionReasons.map((r) => ({
-              text: r.reason,
-              points: r.points,
-              key: r.key,
-              tooltip: getFlagReasonDisplay(r.reason, { tamperingStatus }).tooltip,
-            }))
+          ? decisionInfo.decisionReasons.map((r) => {
+              const disp = getFlagReasonDisplay(r.reason, {
+                tamperingStatus,
+                reasonKey: r.key,
+                deletedAt: r.deleted_at,
+              });
+              return {
+                text: disp.text,
+                points: r.points,
+                key: r.key,
+                tooltip: disp.tooltip,
+              };
+            })
           : (Array.isArray(row.risk?.reasons) ? row.risk.reasons : []).map((txt) =>
               getFlagReasonDisplay(txt, {
                 tamperingStatus,
@@ -819,6 +828,20 @@ export default function FlaggedPage() {
                             });
                           }}
                           onUndoDuplicate={() => handleUndoDuplicateDecision(item.receipt_id)}
+                          restoringMatchId={restoringMatchId}
+                          onRestoreDeletedMatch={async (matchedId) => {
+                            if (!matchedId || restoringMatchId) return;
+                            setRestoringMatchId(matchedId);
+                            try {
+                              await restoreReceipt(matchedId);
+                              showToast('Restored');
+                              await loadData({ silent: true });
+                            } catch (err) {
+                              showToast(err?.message || 'Could not restore receipt.', 'error');
+                            } finally {
+                              setRestoringMatchId(null);
+                            }
+                          }}
                         />
                       )}
                     </article>

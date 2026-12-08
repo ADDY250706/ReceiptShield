@@ -14,6 +14,8 @@ export const DOT_COLORS = {
   neutral: 'bg-[var(--dot-neutral)]',
 };
 
+import { formatReasonText } from './duplicateHelpers.js';
+
 const STATUS_LABELS = {
   checked: 'Checked',
   low_risk: 'Reviewed',
@@ -89,13 +91,25 @@ export function getOverallDuplicateStatus(duplicate) {
   if (!duplicate) return 'NOT_CHECKED';
   const statuses = [
     duplicate.exact_file?.status,
+    duplicate.exact_file_history?.status,
     duplicate.visual_similarity?.status,
     duplicate.transaction?.status,
   ].filter(Boolean);
 
-  if (statuses.includes('MATCH')) return 'MATCH';
+  if (
+    duplicate.exact_file?.status === 'MATCH' ||
+    duplicate.transaction?.status === 'MATCH' ||
+    duplicate.visual_similarity?.status === 'MATCH'
+  ) {
+    return 'MATCH';
+  }
   if (statuses.includes('ERROR')) return 'ERROR';
-  if (statuses.includes('POTENTIAL_MATCH')) return 'POTENTIAL_MATCH';
+  if (
+    statuses.includes('POTENTIAL_MATCH') ||
+    duplicate.exact_file_history?.status === 'MATCH'
+  ) {
+    return 'POTENTIAL_MATCH';
+  }
   if (statuses.length > 0 && statuses.every((s) => s === 'CLEAR')) return 'PASS';
   if (statuses.includes('CLEAR')) return 'CLEAR';
   return 'NOT_CHECKED';
@@ -193,8 +207,12 @@ export function getLowConfidenceFields(receipt) {
   }));
 }
 
-export function getFlagReasonDisplay(reasonText, { tamperingStatus, breakdown } = {}) {
-  const raw = String(reasonText || '').trim();
+export function getFlagReasonDisplay(reasonText, { tamperingStatus, breakdown, reasonKey, deletedAt } = {}) {
+  const raw = formatReasonText(
+    reasonKey || deletedAt
+      ? { key: reasonKey, reason: reasonText, deleted_at: deletedAt }
+      : reasonText
+  );
   const lower = raw.toLowerCase();
 
   let displayText = raw;
@@ -218,6 +236,12 @@ export function getFlagReasonDisplay(reasonText, { tamperingStatus, breakdown } 
   } else if (lower.includes('arithmetic') || lower.includes('reconcile') || lower.includes('line-item')) {
     tooltip =
       'Extracted subtotal, discount, tax, and line-item values did not add up to the printed grand total within rounding tolerance.';
+  } else if (lower.includes('visually similar')) {
+    tooltip =
+      'Another receipt in your account has a matching visual perceptual hash (dHash).';
+  } else if (lower.includes('uploaded before') || lower.includes('permanently deleted')) {
+    tooltip =
+      'The file SHA-256 hash matches an entry in your audit history whose original receipt was permanently deleted.';
   } else if (lower.includes('duplicate') || lower.includes('identical') || lower.includes('matching transaction')) {
     tooltip =
       'Another receipt in your account shares the same file hash or merchant, invoice number, date, and amount.';

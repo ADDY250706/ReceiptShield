@@ -40,6 +40,9 @@ export function ToastProvider({ children }) {
           type,
           actionLabel: options?.actionLabel || null,
           onAction: typeof options?.onAction === 'function' ? options.onAction : null,
+          secondaryActionLabel: options?.secondaryActionLabel || null,
+          onSecondaryAction:
+            typeof options?.onSecondaryAction === 'function' ? options.onSecondaryAction : null,
         },
       ]);
 
@@ -96,6 +99,19 @@ export function ToastProvider({ children }) {
                   className="shrink-0 rounded-[10px] border border-line bg-soft px-2.5 py-1 text-[12px] font-bold text-primary dark:text-active-nav-text hover:bg-card transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary"
                 >
                   {toast.actionLabel}
+                </button>
+              )}
+              {toast.secondaryActionLabel && toast.onSecondaryAction && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    const cb = toast.onSecondaryAction;
+                    removeToast(toast.id);
+                    cb();
+                  }}
+                  className="shrink-0 rounded-[10px] border border-line bg-soft px-2.5 py-1 text-[12px] font-bold text-ink hover:bg-card transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary"
+                >
+                  {toast.secondaryActionLabel}
                 </button>
               )}
               <button
