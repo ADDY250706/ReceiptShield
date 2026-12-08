@@ -66,17 +66,30 @@ def evaluate_system_decision(
     risk_level = risk_data.get("level") or "REVIEW_REQUIRED"
 
     exact_file = dup.get("exact_file") or {}
+    exact_history = dup.get("exact_file_history") or {}
     tx_dup = dup.get("transaction") or {}
     vis_dup = dup.get("visual_similarity") or {}
 
     exact_match_id = (
         exact_file.get("matched_receipt_id")
         if exact_file.get("status") == "MATCH" and exact_file.get("matched_receipt_id")
-        else None
+        else (
+            exact_history.get("matched_receipt_id")
+            if exact_history.get("status") == "MATCH" and exact_history.get("matched_receipt_id")
+            else None
+        )
     )
+    is_perm_deleted_exact = bool(
+        exact_match_id
+        and (
+            (exact_file.get("status") == "MATCH" and exact_file.get("permanently_deleted"))
+            or (exact_history.get("status") == "MATCH" and exact_history.get("permanently_deleted"))
+        )
+    )
+    perm_deleted_at = exact_file.get("deleted_at") or exact_history.get("deleted_at")
     any_dup_match = any(
         isinstance(entry, dict) and entry.get("status") in {"MATCH", "POTENTIAL_MATCH"}
-        for entry in (exact_file, tx_dup, vis_dup)
+        for entry in (exact_file, exact_history, tx_dup, vis_dup)
     )
 
     arithmetic_status = (ver.get("arithmetic") or {}).get("status")
@@ -93,7 +106,7 @@ def evaluate_system_decision(
         "REVIEW_RECOMMENDED",
     }
 
-    if exact_match_id or risk_level == "HIGH_RISK" or risk_score >= config.RISK_HIGH_THRESHOLD:
+    if exact_match_id or risk_score >= config.RISK_HIGH_THRESHOLD or risk_level == "HIGH_RISK":
         system_decision = "rejected"
         detected_duplicate_of = exact_match_id
     elif (
@@ -114,26 +127,56 @@ def evaluate_system_decision(
         system_decision = "needs_review"
         detected_duplicate_of = None
 
-    # Build structured decision_reasons ([{ key, reason, points }])
+    # Build structured decision_reasons ([{ key, reason, points, ... }])
     decision_reasons: list[dict] = []
     seen_keys: set[str] = set()
 
-    def _add_reason(key: str, reason: str, points: int = 0) -> None:
+    def _add_reason(
+        key: str,
+        reason: str,
+        points: int = 0,
+        *,
+        deleted_at: str | None = None,
+        matched_receipt_id: str | None = None,
+    ) -> None:
         if key in seen_keys or not reason:
             return
         seen_keys.add(key)
-        decision_reasons.append({"key": key, "reason": reason, "points": int(points)})
+        entry: dict = {"key": key, "reason": reason, "points": int(points)}
+        if deleted_at:
+            entry["deleted_at"] = deleted_at
+        if matched_receipt_id:
+            entry["matched_receipt_id"] = matched_receipt_id
+        decision_reasons.append(entry)
 
     for item in risk_data.get("breakdown") or []:
         if isinstance(item, dict) and item.get("key") and item.get("reason"):
-            _add_reason(str(item["key"]), str(item["reason"]), int(item.get("points") or 0))
+            _add_reason(
+                str(item["key"]),
+                str(item["reason"]),
+                int(item.get("points") or 0),
+                deleted_at=item.get("deleted_at"),
+                matched_receipt_id=item.get("matched_receipt_id"),
+            )
 
-    if detected_duplicate_of and "exact_duplicate" not in seen_keys:
-        _add_reason(
-            "exact_duplicate",
-            "An identical receipt file was previously uploaded.",
-            config.RISK_POINTS["exact_duplicate"],
-        )
+    if detected_duplicate_of:
+        if is_perm_deleted_exact and "PREVIOUSLY_DELETED_DUPLICATE" not in seen_keys:
+            from backend.risk_engine import format_deleted_timestamp_label
+
+            when_label = format_deleted_timestamp_label(perm_deleted_at)
+            _add_reason(
+                "PREVIOUSLY_DELETED_DUPLICATE",
+                f"Rejected: this exact file was uploaded before and permanently deleted on {when_label}.",
+                config.RISK_POINTS["exact_duplicate"],
+                deleted_at=perm_deleted_at,
+                matched_receipt_id=detected_duplicate_of,
+            )
+        elif not is_perm_deleted_exact and "exact_duplicate" not in seen_keys:
+            _add_reason(
+                "exact_duplicate",
+                "An identical receipt file was previously uploaded.",
+                config.RISK_POINTS["exact_duplicate"],
+            )
 
     if arithmetic_status != "PASS" and "arithmetic_mismatch" not in seen_keys:
         _add_reason(
@@ -147,7 +190,14 @@ def evaluate_system_decision(
         _add_reason("unconfirmed_currency", "Currency needs confirmation before auto-approval.", 0)
 
     if vis_dup.get("status") in {"MATCH", "POTENTIAL_MATCH"}:
-        _add_reason("visual_duplicate", "Visually similar receipt detected and needs review.", 0)
+        if vis_dup.get("permanently_deleted"):
+            _add_reason(
+                "visual_duplicate",
+                "Visually similar receipt detected (earlier receipt was permanently deleted).",
+                0,
+            )
+        else:
+            _add_reason("visual_duplicate", "Visually similar receipt detected and needs review.", 0)
 
     if tx_dup.get("status") in {"MATCH", "POTENTIAL_MATCH"} and "transaction_duplicate" not in seen_keys:
         _add_reason(

@@ -1,5 +1,20 @@
 
+from datetime import datetime, timezone
+
 from backend import config
+
+
+def format_deleted_timestamp_label(raw_ts: str | None) -> str:
+    """Format an ISO timestamp cleanly as 'YYYY-MM-DD HH:MM UTC' for soft-flag messages."""
+    if not raw_ts:
+        return "an earlier date"
+    try:
+        dt = datetime.fromisoformat(str(raw_ts).strip().replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+    except ValueError:
+        return str(raw_ts).strip()
 
 
 def calculate_risk(
@@ -39,8 +54,38 @@ def calculate_risk(
 
     # 2. Duplicate detection
     exact = duplicates.get("exact_file", {})
+    exact_history = duplicates.get("exact_file_history") or {}
     if exact.get("status") == "MATCH":
-        _add("exact_duplicate", pts["exact_duplicate"], "An identical receipt file was previously uploaded.")
+        if exact.get("permanently_deleted"):
+            when_label = format_deleted_timestamp_label(exact.get("deleted_at"))
+            reason_txt = (
+                f"Rejected: this exact file was uploaded before and permanently deleted on {when_label}."
+            )
+            score += pts["exact_duplicate"]
+            reasons.append(reason_txt)
+            breakdown.append({
+                "key": "PREVIOUSLY_DELETED_DUPLICATE",
+                "reason": reason_txt,
+                "points": int(pts["exact_duplicate"]),
+                "deleted_at": exact.get("deleted_at"),
+                "matched_receipt_id": exact.get("matched_receipt_id"),
+            })
+        else:
+            _add("exact_duplicate", pts["exact_duplicate"], "An identical receipt file was previously uploaded.")
+    elif exact_history.get("status") == "MATCH":
+        when_label = format_deleted_timestamp_label(exact_history.get("deleted_at"))
+        reason_txt = (
+            f"Rejected: this exact file was uploaded before and permanently deleted on {when_label}."
+        )
+        score += pts["exact_duplicate"]
+        reasons.append(reason_txt)
+        breakdown.append({
+            "key": "PREVIOUSLY_DELETED_DUPLICATE",
+            "reason": reason_txt,
+            "points": int(pts["exact_duplicate"]),
+            "deleted_at": exact_history.get("deleted_at"),
+            "matched_receipt_id": exact_history.get("matched_receipt_id"),
+        })
 
     transaction = duplicates.get("transaction", {})
     if transaction.get("status") == "MATCH":

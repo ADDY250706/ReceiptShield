@@ -14,6 +14,8 @@ export const DOT_COLORS = {
   neutral: 'bg-[var(--dot-neutral)]',
 };
 
+import { formatReasonText } from './duplicateHelpers.js';
+
 const STATUS_LABELS = {
   checked: 'Checked',
   low_risk: 'Reviewed',
@@ -89,13 +91,25 @@ export function getOverallDuplicateStatus(duplicate) {
   if (!duplicate) return 'NOT_CHECKED';
   const statuses = [
     duplicate.exact_file?.status,
+    duplicate.exact_file_history?.status,
     duplicate.visual_similarity?.status,
     duplicate.transaction?.status,
   ].filter(Boolean);
 
-  if (statuses.includes('MATCH')) return 'MATCH';
+  if (
+    duplicate.exact_file?.status === 'MATCH' ||
+    duplicate.transaction?.status === 'MATCH' ||
+    duplicate.visual_similarity?.status === 'MATCH'
+  ) {
+    return 'MATCH';
+  }
   if (statuses.includes('ERROR')) return 'ERROR';
-  if (statuses.includes('POTENTIAL_MATCH')) return 'POTENTIAL_MATCH';
+  if (
+    statuses.includes('POTENTIAL_MATCH') ||
+    duplicate.exact_file_history?.status === 'MATCH'
+  ) {
+    return 'POTENTIAL_MATCH';
+  }
   if (statuses.length > 0 && statuses.every((s) => s === 'CLEAR')) return 'PASS';
   if (statuses.includes('CLEAR')) return 'CLEAR';
   return 'NOT_CHECKED';
@@ -193,8 +207,12 @@ export function getLowConfidenceFields(receipt) {
   }));
 }
 
-export function getFlagReasonDisplay(reasonText, { tamperingStatus, breakdown } = {}) {
-  const raw = String(reasonText || '').trim();
+export function getFlagReasonDisplay(reasonText, { tamperingStatus, breakdown, reasonKey, deletedAt } = {}) {
+  const raw = formatReasonText(
+    reasonKey || deletedAt
+      ? { key: reasonKey, reason: reasonText, deleted_at: deletedAt }
+      : reasonText
+  );
   const lower = raw.toLowerCase();
 
   let displayText = raw;
@@ -218,6 +236,12 @@ export function getFlagReasonDisplay(reasonText, { tamperingStatus, breakdown } 
   } else if (lower.includes('arithmetic') || lower.includes('reconcile') || lower.includes('line-item')) {
     tooltip =
       'Extracted subtotal, discount, tax, and line-item values did not add up to the printed grand total within rounding tolerance.';
+  } else if (lower.includes('visually similar')) {
+    tooltip =
+      'Another receipt in your account has a matching visual perceptual hash (dHash).';
+  } else if (lower.includes('uploaded before') || lower.includes('permanently deleted')) {
+    tooltip =
+      'The file SHA-256 hash matches an entry in your audit history whose original receipt was permanently deleted.';
   } else if (lower.includes('duplicate') || lower.includes('identical') || lower.includes('matching transaction')) {
     tooltip =
       'Another receipt in your account shares the same file hash or merchant, invoice number, date, and amount.';
@@ -239,4 +263,100 @@ export function getFlagReasonDisplay(reasonText, { tamperingStatus, breakdown } 
   }
 
   return { text: displayText, tooltip, points };
+}
+
+export function getDecisionBadge(finalDecision) {
+  const norm = String(finalDecision || '').trim().toLowerCase();
+  if (norm === 'passed' || norm === 'approved') {
+    return { label: 'Passed', tone: 'green', key: 'passed' };
+  }
+  if (norm === 'rejected') {
+    return { label: 'Rejected', tone: 'red', key: 'rejected' };
+  }
+  if (norm === 'needs_review') {
+    return { label: 'Needs review', tone: 'amber', key: 'needs_review' };
+  }
+  return { label: 'Needs review', tone: 'amber', key: 'needs_review' };
+}
+
+export function formatActorName(decidedBy, currentUser = null) {
+  if (!decidedBy || decidedBy === 'system') return 'Auto';
+  const raw = String(decidedBy).trim();
+  if (
+    currentUser &&
+    (raw === currentUser.email || raw === currentUser.displayName || raw === currentUser.uid)
+  ) {
+    return 'you';
+  }
+  if (raw.includes('@')) {
+    return raw.split('@')[0];
+  }
+  return raw;
+}
+
+export function getDecisionSourceLabel(decisionSource, decidedBy, currentUser = null) {
+  if (decisionSource === 'user') {
+    return `By ${formatActorName(decidedBy, currentUser)}`;
+  }
+  return 'Auto';
+}
+
+export function extractReceiptDecision(item) {
+  if (!item || typeof item !== 'object') {
+    return {
+      hasDecisionFields: false,
+      systemDecision: null,
+      finalDecision: 'needs_review',
+      decisionSource: 'system',
+      decisionReasons: [],
+      decidedBy: null,
+      decidedAt: null,
+      decisionNote: null,
+      rulesVersion: null,
+      duplicateOf: null,
+      spotCheck: false,
+      shadowMode: false,
+      isOverridden: false,
+    };
+  }
+  const rec = item.receipt && typeof item.receipt === 'object' ? item.receipt : {};
+  const systemDecision = item.system_decision ?? rec.system_decision ?? null;
+  const finalDecision = item.final_decision ?? rec.final_decision ?? null;
+  const decisionSource = item.decision_source ?? rec.decision_source ?? 'system';
+  const decisionReasons = Array.isArray(item.decision_reasons)
+    ? item.decision_reasons
+    : Array.isArray(rec.decision_reasons)
+    ? rec.decision_reasons
+    : [];
+  const decidedBy = item.decided_by ?? rec.decided_by ?? null;
+  const decidedAt = item.decided_at ?? rec.decided_at ?? null;
+  const decisionNote = item.decision_note ?? item.review_note ?? rec.decision_note ?? null;
+  const rulesVersion = item.rules_version ?? rec.rules_version ?? null;
+  const duplicateOf = item.duplicate_of ?? rec.duplicate_of ?? null;
+  const spotCheck = Boolean(item.spot_check ?? rec.spot_check);
+  const shadowMode = Boolean(item.shadow_mode ?? rec.shadow_mode);
+  const hasDecisionFields = finalDecision !== null && systemDecision !== null;
+  const effectiveFinal = finalDecision || 'needs_review';
+  const isOverridden =
+    decisionSource === 'user' && Boolean(systemDecision) && effectiveFinal !== systemDecision;
+
+  return {
+    hasDecisionFields,
+    systemDecision,
+    finalDecision: effectiveFinal,
+    decisionSource,
+    decisionReasons,
+    decidedBy,
+    decidedAt,
+    decisionNote,
+    rulesVersion,
+    duplicateOf,
+    spotCheck,
+    shadowMode,
+    isOverridden,
+  };
+}
+
+export function isMissingDecisionEndpointError(err) {
+  return err?.status === 404 || err?.status === 405;
 }

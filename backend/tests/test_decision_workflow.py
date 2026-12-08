@@ -11,7 +11,7 @@ from fastapi.testclient import TestClient
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "../..")))
 
 from ai_engine.receipt_parser import parse_receipt
-from backend import config, database
+from backend import config, database, storage
 from backend.auth import get_current_user
 from backend.decision_engine import evaluate_system_decision
 from backend.main import app
@@ -31,32 +31,19 @@ def _make_png_bytes(seed: int = 1) -> bytes:
 
 
 def _cleanup(user_ids: list[str], stored_paths: list[str]) -> None:
-    conn = database.get_connection()
-    try:
-        cur = conn.cursor()
+    with database.get_connection() as conn:
         for uid in user_ids:
-            rows = cur.execute(
-                "SELECT stored_filename FROM receipts WHERE user_id = ?",
+            rows = conn.execute(
+                "SELECT stored_filename FROM receipts WHERE COALESCE(owner_uid, user_id) = %s",
                 (uid,),
             ).fetchall()
             for r in rows:
-                p = os.path.abspath(os.path.join("storage/originals", r["stored_filename"]))
-                if os.path.exists(p):
-                    try:
-                        os.remove(p)
-                    except OSError:
-                        pass
-            cur.execute("DELETE FROM duplicate_dismissals WHERE user_id = ?", (uid,))
-            cur.execute("DELETE FROM receipts WHERE user_id = ?", (uid,))
-        conn.commit()
-    finally:
-        conn.close()
-    for p in stored_paths:
-        if p and os.path.exists(p):
-            try:
-                os.remove(p)
-            except OSError:
-                pass
+                try:
+                    storage.delete_receipt_bytes(r["stored_filename"])
+                except Exception:
+                    pass
+            conn.execute("DELETE FROM duplicate_dismissals WHERE COALESCE(owner_uid, user_id) = %s", (uid,))
+            conn.execute("DELETE FROM receipts WHERE COALESCE(owner_uid, user_id) = %s", (uid,))
 
 
 def run_tests() -> None:
@@ -212,8 +199,11 @@ def run_tests() -> None:
 
         # File & row preserved for audit
         assert database.get_receipt_by_id(id2) is not None
-        r_file = client.get(f"/api/receipts/{id2}/file")
+        r_file = client.get(f"/api/receipts/{id2}/file?format=json")
         assert r_file.status_code == 200
+        assert r_file.json()["signed_url"]
+        r_file_redir = client.get(f"/api/receipts/{id2}/file", follow_redirects=False)
+        assert r_file_redir.status_code in (302, 307)
 
         # Server payout guard: passed (#1) allowed, rejected (#2) blocked with 409
         r_pay_rej = client.post(f"/api/receipts/{id2}/payout")

@@ -1,2 +1,5 @@
 firebase-admin
 reportlab
+psycopg[binary]
+supabase
+apscheduler

@@ -1,15 +1,35 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
-import { Camera, FileText, Loader2, Receipt, Trash2, Upload } from 'lucide-react';
+import { Camera, CheckCircle2, FileText, Loader2, Receipt, Trash2, Upload, X } from 'lucide-react';
 import AppShell from '../components/AppShell';
-import StatusPill from '../components/StatusPill';
+import DecisionStatusBadges from '../components/DecisionStatusBadges';
+import { ReceiptDates, ReviewedByLine } from '../components/ReceiptDates';
 import ErrorBanner from '../components/ErrorBanner';
 import { analyzeReceipt, getReceipts, MAX_FILE_MB, validateReceiptFile } from '../services/api';
-import { getRiskLevelBadge } from '../utils/statusMappings';
-import { formatMoney, formatReceiptDate, getFieldInfo } from '../utils/formatters';
+import { extractReceiptDecision } from '../utils/statusMappings';
+import { formatMoney, getFieldInfo } from '../utils/formatters';
+import { useAuth } from '../context/AuthContext';
 import { useToast } from '../context/ToastContext';
 
+const PROCESSING_STAGES = [
+  { key: 'uploading', label: 'Uploading receipt' },
+  { key: 'preprocessing', label: 'Preprocessing image' },
+  { key: 'extracting', label: 'Extracting receipt details' },
+  { key: 'verifying', label: 'Checking duplicates and arithmetic' },
+  { key: 'tampering', label: 'Analyzing image integrity' },
+  { key: 'finalizing', label: 'Finalizing verification' },
+];
+
+function createInitialStageStates() {
+  const initial = {};
+  for (const st of PROCESSING_STAGES) {
+    initial[st.key] = { status: 'pending', meta: {} };
+  }
+  return initial;
+}
+
 function getFriendlyUploadError(err) {
+  const refSuffix = err?.requestId ? ` (Ref: ${err.requestId})` : '';
   switch (err?.code) {
     case 'UNSUPPORTED_TYPE':
     case 'FILE_TOO_LARGE':
@@ -19,6 +39,16 @@ function getFriendlyUploadError(err) {
         title: 'File could not be accepted',
         message: err.message,
       };
+    case 'TIMEOUT':
+      return {
+        title: 'Verification timed out',
+        message: err.message || 'The verification request took too long. Please try again.',
+      };
+    case 'ABORTED':
+      return {
+        title: 'Upload cancelled',
+        message: 'Receipt verification was cancelled.',
+      };
     case 'RATE_LIMITED':
       return {
         title: 'Too many uploads',
@@ -27,26 +57,30 @@ function getFriendlyUploadError(err) {
     case 'SERVICE_UNAVAILABLE':
       return {
         title: 'Verification temporarily unavailable',
-        message: 'We could not reach the verification service right now. Please try again.',
+        message: `${err?.message || 'We could not reach the verification service right now. Please try again.'}${refSuffix}`,
       };
     default:
       return {
         title: 'Receipt check could not finish',
-        message: 'Something interrupted the verification. Please try again.',
+        message: `${err?.message || 'Something interrupted the verification. Please try again.'}${refSuffix}`,
       };
   }
 }
 
 export default function UploadPage() {
+  const { user } = useAuth();
   const navigate = useNavigate();
   const { showToast } = useToast();
   const fileInputRef = useRef(null);
   const cameraInputRef = useRef(null);
+  const submittingRef = useRef(false);
+  const abortControllerRef = useRef(null);
 
   const [dragActive, setDragActive] = useState(false);
   const [selectedFile, setSelectedFile] = useState(null);
   const [previewUrl, setPreviewUrl] = useState('');
   const [processingStatus, setProcessingStatus] = useState(null);
+  const [stageStates, setStageStates] = useState(() => createInitialStageStates());
   const [error, setError] = useState(null);
 
   const [recentReceipts, setRecentReceipts] = useState([]);
@@ -78,8 +112,14 @@ export default function UploadPage() {
     };
   }, [previewUrl]);
 
+  useEffect(() => {
+    return () => {
+      abortControllerRef.current?.abort();
+    };
+  }, []);
+
   async function handleFileSelect(file) {
-    if (!file) return;
+    if (!file || submittingRef.current) return;
     setError(null);
 
     try {
@@ -100,23 +140,42 @@ export default function UploadPage() {
   }
 
   function clearSelectedFile() {
+    if (submittingRef.current) return;
     if (previewUrl) URL.revokeObjectURL(previewUrl);
     setPreviewUrl('');
     setSelectedFile(null);
     setError(null);
     setProcessingStatus(null);
+    setStageStates(createInitialStageStates());
     if (fileInputRef.current) fileInputRef.current.value = '';
     if (cameraInputRef.current) cameraInputRef.current.value = '';
   }
 
+  function handleCancelUpload() {
+    abortControllerRef.current?.abort();
+  }
+
   async function handleUploadSubmit() {
-    if (!selectedFile || isAnalyzing) return;
+    if (!selectedFile || isAnalyzing || submittingRef.current) return;
+    submittingRef.current = true;
+    const controller = new AbortController();
+    abortControllerRef.current = controller;
+
     setError(null);
     setProcessingStatus('UPLOADED');
+    setStageStates(createInitialStageStates());
 
     try {
       const result = await analyzeReceipt(selectedFile, {
+        signal: controller.signal,
+        timeoutMs: 120000,
         onStatusChange: (nextStatus) => setProcessingStatus(nextStatus),
+        onStage: ({ stage, status, meta }) => {
+          setStageStates((prev) => ({
+            ...prev,
+            [stage]: { status, meta: meta || {} },
+          }));
+        },
       });
       showToast('Receipt checked successfully.');
       navigate(`/receipts/${result.receipt_id}`);
@@ -126,6 +185,11 @@ export default function UploadPage() {
       const friendly = getFriendlyUploadError(err);
       setError(friendly);
       showToast(friendly.message, 'error');
+    } finally {
+      submittingRef.current = false;
+      if (abortControllerRef.current === controller) {
+        abortControllerRef.current = null;
+      }
     }
   }
 
@@ -171,27 +235,87 @@ export default function UploadPage() {
           />
         ) : isAnalyzing ? (
           <div
-            className="rs-card px-6 py-16 text-center"
+            className="rs-card px-6 py-10 sm:px-8"
             role="status"
             aria-live="polite"
           >
-            <div className="mx-auto h-14 w-14 rounded-full bg-active-nav-bg text-active-nav-text flex items-center justify-center">
-              <Loader2 className="h-6 w-6 animate-spin" aria-hidden="true" />
+            <div className="flex flex-col items-center text-center">
+              <div className="h-12 w-12 rounded-full bg-active-nav-bg text-active-nav-text flex items-center justify-center">
+                <Loader2 className="h-5 w-5 animate-spin" aria-hidden="true" />
+              </div>
+              <p className="mt-4 text-[17px] font-bold text-ink">
+                Checking your receipt…
+              </p>
+              <p className="mt-1 text-[13px] text-muted">
+                {selectedFile?.name ? `${selectedFile.name} · ` : ''}Live verification stages below
+              </p>
             </div>
-            <p className="mt-4 text-[17px] font-bold text-ink">
-              Checking your receipt…
-            </p>
-            <p className="mt-1.5 text-[14px] text-muted">
-              {processingStatus === 'UPLOADED'
-                ? 'Sending your file securely.'
-                : 'Extracting details and running verification checks.'}
-            </p>
-            <div className="mt-6 max-w-[260px] mx-auto h-2 rounded-full bg-soft overflow-hidden">
-              <div
-                className={`h-full rounded-full bg-primary transition-all duration-200 ${
-                  processingStatus === 'UPLOADED' ? 'w-1/3' : 'w-3/4'
-                }`}
-              />
+
+            <ol className="mt-6 max-w-md mx-auto space-y-2.5 text-left">
+              {PROCESSING_STAGES.map((stage, idx) => {
+                const state = stageStates[stage.key] || { status: 'pending', meta: {} };
+                const isDone = state.status === 'done';
+                const isActive = state.status === 'active';
+                const durSec =
+                  typeof state.meta?.duration_ms === 'number'
+                    ? `${(state.meta.duration_ms / 1000).toFixed(1)}s`
+                    : null;
+
+                return (
+                  <li
+                    key={stage.key}
+                    className={`flex items-center justify-between gap-3 rounded-[12px] border px-3.5 py-2.5 text-[13px] transition-colors ${
+                      isDone
+                        ? 'border-[var(--dot-green)]/40 bg-[var(--success-bg)]/25 text-ink'
+                        : isActive
+                        ? 'border-primary/50 bg-active-nav-bg/40 text-ink font-semibold'
+                        : 'border-line bg-bg/50 text-muted'
+                    }`}
+                  >
+                    <div className="flex items-center gap-2.5 min-w-0">
+                      {isDone ? (
+                        <CheckCircle2
+                          className="h-4 w-4 text-[var(--dot-green)] shrink-0"
+                          aria-hidden="true"
+                        />
+                      ) : isActive ? (
+                        <Loader2
+                          className="h-4 w-4 animate-spin text-primary dark:text-active-nav-text shrink-0"
+                          aria-hidden="true"
+                        />
+                      ) : (
+                        <span
+                          className="h-4 w-4 rounded-full border border-line text-[10px] font-bold flex items-center justify-center shrink-0"
+                          aria-hidden="true"
+                        >
+                          {idx + 1}
+                        </span>
+                      )}
+                      <span className="truncate">{stage.label}</span>
+                    </div>
+                    <span className="text-[11px] font-mono shrink-0">
+                      {isDone && durSec
+                        ? durSec
+                        : isDone
+                        ? 'Done'
+                        : isActive
+                        ? 'Running'
+                        : 'Waiting'}
+                    </span>
+                  </li>
+                );
+              })}
+            </ol>
+
+            <div className="mt-6 flex justify-center">
+              <button
+                type="button"
+                onClick={handleCancelUpload}
+                className="rs-btn-secondary !py-1.5 !px-3.5 text-[13px]"
+              >
+                <X className="h-4 w-4" aria-hidden="true" />
+                Cancel
+              </button>
             </div>
           </div>
         ) : selectedFile ? (
@@ -365,17 +489,9 @@ export default function UploadPage() {
           ) : (
             <ul className="mt-3 divide-y divide-line">
               {recentReceipts.map((item) => {
-                const effectiveLevel =
-                  item.review_status === 'approved'
-                    ? 'LOW_RISK'
-                    : item.review_status === 'rejected'
-                    ? 'HIGH_RISK'
-                    : item.risk?.level;
-                const badge = getRiskLevelBadge(effectiveLevel);
+                const decInfo = extractReceiptDecision(item);
                 const merchantName =
                   item.merchant ?? getFieldInfo(item.receipt?.merchant).value;
-                const rawDate = item.date ?? getFieldInfo(item.receipt?.date).value;
-                const dateLabel = formatReceiptDate(rawDate) || '—';
                 const total = item.total ?? getFieldInfo(item.receipt?.total).value ?? null;
                 const currency = item.currency ?? getFieldInfo(item.receipt?.currency).value ?? null;
                 const printedSymbol = item.currency_symbol ?? item.receipt?.currency_symbol ?? null;
@@ -384,20 +500,25 @@ export default function UploadPage() {
                   <li key={item.receipt_id}>
                     <Link
                       to={`/receipts/${item.receipt_id}`}
-                      className="py-3.5 grid grid-cols-[1fr_auto_auto] sm:grid-cols-4 items-center gap-3 hover:bg-soft -mx-3 px-3 rounded-[12px] transition-colors duration-150"
+                      className="py-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 hover:bg-soft -mx-3 px-3 rounded-[12px] transition-colors duration-150"
                     >
-                      <span className="text-[14px] font-semibold text-ink truncate min-w-0">
-                        {merchantName || 'Not found'}
-                      </span>
-                      <span className="text-[13px] font-medium text-ink hidden sm:inline text-right whitespace-nowrap">
-                        {amountLabel || '—'}
-                      </span>
-                      <span className="text-[13px] text-muted sm:text-center whitespace-nowrap">
-                        {dateLabel}
-                      </span>
-                      <span className="justify-self-end">
-                        <StatusPill label={badge.label} tone={badge.tone} showDot />
-                      </span>
+                      <div className="min-w-0 space-y-1">
+                        <div className="flex items-center gap-2.5 flex-wrap">
+                          <span className="text-[14px] font-semibold text-ink truncate">
+                            {merchantName || 'Not found'}
+                          </span>
+                          {amountLabel && (
+                            <span className="text-[13px] font-medium text-ink">
+                              {amountLabel}
+                            </span>
+                          )}
+                        </div>
+                        <ReceiptDates item={item} variant="inline" className="text-[12px]" />
+                      </div>
+                      <div className="flex flex-col sm:items-end gap-1 shrink-0">
+                        <DecisionStatusBadges decisionInfo={decInfo} currentUser={user} compact />
+                        <ReviewedByLine item={item} currentUser={user} className="sm:text-right" />
+                      </div>
                     </Link>
                   </li>
                 );

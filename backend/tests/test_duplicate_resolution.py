@@ -8,19 +8,20 @@ from fastapi.testclient import TestClient
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "../..")))
 
-from backend import database
+from backend import database, storage
 from backend.auth import get_current_user
-from backend.duplicate_detector import detect_duplicates
+from backend.duplicate_detector import compute_dhash_hex_from_bytes, detect_duplicates
 from backend.main import app
 
 
-def _make_test_image(path: str, seed: int = 1) -> None:
-    os.makedirs(os.path.dirname(path), exist_ok=True)
+def _make_test_image_bytes(seed: int = 1) -> bytes:
     img = np.zeros((120, 120, 3), dtype=np.uint8)
     for y in range(120):
         for x in range(120):
             img[y, x] = ((x * (seed + 3) + y * 5) % 255, (x + y * (seed + 2)) % 255, (y * 7) % 255)
-    cv2.imwrite(path, img)
+    ok, buf = cv2.imencode(".png", img)
+    assert ok
+    return buf.tobytes()
 
 
 def _insert_receipt(
@@ -35,20 +36,23 @@ def _insert_receipt(
     currency_symbol: str = "₹",
     invoice_number: str = "INV-100",
     file_hash: str,
-    stored_path: str,
+    image_bytes: bytes,
     verification: dict,
     risk_score: int = 45,
     risk_level: str = "medium",
     risk_reasons: list[str] | None = None,
 ) -> None:
-    stored_filename = os.path.basename(stored_path)
+    stored_filename = storage.build_storage_key(user_id, receipt_id, ".png")
+    storage.save_receipt_bytes(image_bytes, stored_filename, "image/png", upsert=True)
+    dhash_hex = compute_dhash_hex_from_bytes(image_bytes, extension=".png")
     upload_data = {
         "receipt_id": receipt_id,
-        "original_filename": stored_filename,
+        "original_filename": f"{receipt_id}.png",
         "stored_filename": stored_filename,
         "file_type": "image/png",
-        "file_size": os.path.getsize(stored_path) if os.path.exists(stored_path) else 100,
+        "file_size": len(image_bytes),
         "sha256": file_hash,
+        "visual_dhash": dhash_hex,
     }
     analysis = {
         "receipt_id": receipt_id,
@@ -71,51 +75,35 @@ def _insert_receipt(
             "level": risk_level,
             "reasons": risk_reasons or [],
         },
-        "file": {
-            "filename": stored_filename,
-            "stored_filename": stored_filename,
-            "sha256": file_hash,
-            "stored_path": stored_path,
-        },
     }
     database.create_receipt(upload_data, user_id)
     database.update_receipt_result(receipt_id, user_id, analysis, status="COMPLETED")
-    conn = database.get_connection()
-    try:
+    with database.get_connection() as conn:
         conn.execute(
-            "UPDATE receipts SET created_at = ? WHERE receipt_id = ?",
+            "UPDATE receipts SET created_at = %s WHERE receipt_id = %s",
             (created_at, receipt_id),
         )
-        conn.commit()
-    finally:
-        conn.close()
 
 
-def _cleanup_test_data(receipt_ids: list[str], user_ids: list[str], file_paths: list[str]) -> None:
-    conn = database.get_connection()
-    try:
-        cur = conn.cursor()
+def _cleanup_test_data(receipt_ids: list[str], user_ids: list[str], storage_keys: list[str]) -> None:
+    with database.get_connection() as conn:
         if receipt_ids:
-            placeholders = ",".join("?" for _ in receipt_ids)
-            cur.execute(
+            placeholders = ",".join("%s" for _ in receipt_ids)
+            conn.execute(
                 f"DELETE FROM duplicate_dismissals WHERE receipt_id IN ({placeholders}) OR matched_receipt_id IN ({placeholders})",
                 receipt_ids + receipt_ids,
             )
-            cur.execute(f"DELETE FROM receipts WHERE receipt_id IN ({placeholders})", receipt_ids)
+            conn.execute(f"DELETE FROM receipts WHERE receipt_id IN ({placeholders})", receipt_ids)
         if user_ids:
-            placeholders = ",".join("?" for _ in user_ids)
-            cur.execute(f"DELETE FROM duplicate_dismissals WHERE user_id IN ({placeholders})", user_ids)
-            cur.execute(f"DELETE FROM receipts WHERE user_id IN ({placeholders})", user_ids)
-        conn.commit()
-    finally:
-        conn.close()
+            placeholders = ",".join("%s" for _ in user_ids)
+            conn.execute(f"DELETE FROM duplicate_dismissals WHERE COALESCE(owner_uid, user_id) IN ({placeholders})", user_ids)
+            conn.execute(f"DELETE FROM receipts WHERE COALESCE(owner_uid, user_id) IN ({placeholders})", user_ids)
 
-    for path in file_paths:
-        if path and os.path.exists(path):
-            try:
-                os.remove(path)
-            except OSError:
-                pass
+    for key in storage_keys:
+        try:
+            storage.delete_receipt_bytes(key)
+        except Exception:
+            pass
 
 
 def run_tests() -> None:
@@ -131,17 +119,12 @@ def run_tests() -> None:
     vis_orig_id = f"test-vis-orig-{tag}"
     dup_visual_id = f"test-dup-vis-{tag}"
     receipt_ids = [orig_id, dup_exact_id, dup_tx_id, vis_orig_id, dup_visual_id]
+    storage_keys = [storage.build_storage_key(owner_id, rid, ".png") for rid in receipt_ids]
 
-    img_orig = os.path.abspath(f"storage/originals/test_dup_orig_{tag}.png")
-    img_tx = os.path.abspath(f"storage/originals/test_dup_tx_{tag}.png")
-    img_vis_orig = os.path.abspath(f"storage/originals/test_dup_vis_orig_{tag}.png")
-    img_vis = os.path.abspath(f"storage/originals/test_dup_vis_{tag}.png")
-    created_files = [img_orig, img_tx, img_vis_orig, img_vis]
-
-    _make_test_image(img_orig, seed=1)
-    _make_test_image(img_tx, seed=7)
-    _make_test_image(img_vis_orig, seed=13)
-    _make_test_image(img_vis, seed=13)
+    bytes_orig = _make_test_image_bytes(seed=1)
+    bytes_tx = _make_test_image_bytes(seed=7)
+    bytes_vis_orig = _make_test_image_bytes(seed=13)
+    bytes_vis = _make_test_image_bytes(seed=13)
 
     shared_hash = f"hash-shared-{tag}"
     tx_hash = f"hash-tx-{tag}"
@@ -167,7 +150,7 @@ def run_tests() -> None:
             total=563.0,
             invoice_number="GD-001",
             file_hash=shared_hash,
-            stored_path=img_orig,
+            image_bytes=bytes_orig,
             verification={
                 "status": "VERIFIED",
                 "duplicate": {
@@ -191,7 +174,7 @@ def run_tests() -> None:
             total=563.0,
             invoice_number="GD-001",
             file_hash=shared_hash,
-            stored_path=img_orig,
+            image_bytes=bytes_orig,
             verification={
                 "status": "NEEDS_REVIEW",
                 "duplicate": {
@@ -215,7 +198,7 @@ def run_tests() -> None:
             total=563.0,
             invoice_number="GD-002",
             file_hash=tx_hash,
-            stored_path=img_tx,
+            image_bytes=bytes_tx,
             verification={
                 "status": "NEEDS_REVIEW",
                 "duplicate": {
@@ -239,7 +222,7 @@ def run_tests() -> None:
             total=85.0,
             invoice_number="NW-1",
             file_hash=vis_orig_hash,
-            stored_path=img_vis_orig,
+            image_bytes=bytes_vis_orig,
             verification={
                 "status": "VERIFIED",
                 "duplicate": {
@@ -263,7 +246,7 @@ def run_tests() -> None:
             total=120.0,
             invoice_number="OC-9",
             file_hash=vis_hash,
-            stored_path=img_vis,
+            image_bytes=bytes_vis,
             verification={
                 "status": "NEEDS_REVIEW",
                 "duplicate": {
@@ -326,7 +309,8 @@ def run_tests() -> None:
         assert matches[0]["summary"]["merchant"] == "Garam Dharam", matches[0]["summary"]
         assert matches[0]["summary"]["currency"] == "INR", matches[0]["summary"]
         assert matches[0]["summary"]["invoice_number"] == "GD-001", matches[0]["summary"]
-        assert matches[0]["summary"]["uploaded_at"] == t1, matches[0]["summary"]
+        from datetime import datetime
+        assert datetime.fromisoformat(matches[0]["summary"]["uploaded_at"].replace("Z", "+00:00")) == datetime.fromisoformat(t1), matches[0]["summary"]
         assert matches[0]["summary"]["image_url"], matches[0]["summary"]
         assert matches[1]["matched_receipt_id"] == dup_exact_id, matches
         assert matches[1]["match_type"] == "same_transaction", matches[1]
@@ -362,7 +346,7 @@ def run_tests() -> None:
 
         # Pair dismissal remembered in detect_duplicates
         redetect = detect_duplicates(
-            {"sha256": vis_hash, "stored_path": img_vis},
+            {"sha256": vis_hash, "file_bytes": bytes_vis, "extension": ".png"},
             {"merchant": "Other Cafe", "date": "2026-12-02", "total": 120.0},
             owner_id,
             exclude_receipt_id=dup_visual_id,
@@ -433,7 +417,7 @@ def run_tests() -> None:
         print("ALL test_duplicate_resolution ASSERTIONS PASSED!")
     finally:
         app.dependency_overrides.pop(get_current_user, None)
-        _cleanup_test_data(receipt_ids, [owner_id, other_id], created_files)
+        _cleanup_test_data(receipt_ids, [owner_id, other_id], storage_keys)
 
 
 if __name__ == "__main__":

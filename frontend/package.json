@@ -7,7 +7,9 @@
     "dev": "vite",
     "build": "vite build",
     "preview": "vite preview",
-    "lint": "eslint ."
+    "lint": "eslint .",
+    "test:unit": "node --test src/utils/*.test.mjs",
+    "test:all": "node --test src/utils/*.test.mjs && npm run lint && npm run build"
   },
   "dependencies": {
     "firebase": "13.4.0",

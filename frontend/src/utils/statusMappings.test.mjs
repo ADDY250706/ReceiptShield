@@ -5,7 +5,10 @@ import {
   guessLikelyCurrency,
 } from './formatMoney.js';
 import {
+  extractReceiptDecision,
   getCheckStatusBadge,
+  getDecisionBadge,
+  getDecisionSourceLabel,
   getFlagReasonDisplay,
   getLowConfidenceFields,
   getRiskLevelBadge,
@@ -72,4 +75,32 @@ test('getFlagReasonDisplay and getLowConfidenceFields clarify AJA EXPRESS flags'
     uncertain_fields: ['currency'],
   });
   assert.deepEqual(lowFields, [{ field: 'currency', label: 'Currency', score: 0.4 }]);
+});
+
+test('decision workflow badges and metadata reflect backend fields without local recomputation', () => {
+  assert.deepEqual(getDecisionBadge('passed'), { label: 'Passed', tone: 'green', key: 'passed' });
+  assert.deepEqual(getDecisionBadge('needs_review'), {
+    label: 'Needs review',
+    tone: 'amber',
+    key: 'needs_review',
+  });
+  assert.deepEqual(getDecisionBadge('rejected'), { label: 'Rejected', tone: 'red', key: 'rejected' });
+
+  assert.equal(getDecisionSourceLabel('system', 'system'), 'Auto');
+  assert.equal(getDecisionSourceLabel('user', 'alex@company.com', { email: 'other@x.com' }), 'By alex');
+  assert.equal(getDecisionSourceLabel('user', 'alex@company.com', { email: 'alex@company.com' }), 'By you');
+
+  const extracted = extractReceiptDecision({
+    receipt: {
+      system_decision: 'rejected',
+      final_decision: 'passed',
+      decision_source: 'user',
+      decision_reasons: [{ key: 'exact_duplicate', reason: 'Exact duplicate', points: 40 }],
+      decided_by: 'alice@example.com',
+      spot_check: false,
+    },
+  });
+  assert.equal(extracted.hasDecisionFields, true);
+  assert.equal(extracted.isOverridden, true);
+  assert.equal(extracted.decisionReasons.length, 1);
 });

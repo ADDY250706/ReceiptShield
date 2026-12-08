@@ -1,15 +1,27 @@
-import { useCallback, useEffect, useState } from 'react';
-import { ChevronLeft, ChevronRight, FileText, RefreshCw } from 'lucide-react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { ChevronLeft, ChevronRight, Eye, EyeOff, FileText, RefreshCw } from 'lucide-react';
 import { fetchReceiptFileBlobUrl } from '../services/api';
+import {
+  computeDrawnImageRect,
+  isFractionalBbox,
+  mergeTouchingRegions,
+  resolveReferenceDimensions,
+  scaleRegionToRenderedBox,
+} from '../utils/regionOverlay';
 
-export default function ReceiptPreview({ receiptId, pages = [], suspiciousRegions = [] }) {
-  const normalizedPages =
-    Array.isArray(pages) && pages.length > 0
-      ? pages
-      : [{ page: 1, width: 800, height: 1120 }];
+export default function ReceiptPreview({
+  receiptId,
+  pages = [],
+  suspiciousRegions = [],
+  tampering = null,
+}) {
+  const hasRealPages = Array.isArray(pages) && pages.length > 0;
+  const normalizedPages = hasRealPages ? pages : [{ page: 1, width: null, height: null }];
 
   const [activePage, setActivePage] = useState(normalizedPages[0].page || 1);
   const [hoveredIdx, setHoveredIdx] = useState(null);
+  const [showRegions, setShowRegions] = useState(true);
+  const [drawnRect, setDrawnRect] = useState(null);
   const [blobState, setBlobState] = useState({
     url: '',
     contentType: '',
@@ -17,10 +29,14 @@ export default function ReceiptPreview({ receiptId, pages = [], suspiciousRegion
     error: '',
   });
 
+  const wrapperRef = useRef(null);
+  const imgRef = useRef(null);
+
   const loadPreview = useCallback(async () => {
     let active = true;
     let createdUrl = '';
     setBlobState({ url: '', contentType: '', loading: true, error: '' });
+    setDrawnRect(null);
 
     try {
       const result = await fetchReceiptFileBlobUrl(receiptId, activePage);
@@ -65,75 +81,178 @@ export default function ReceiptPreview({ receiptId, pages = [], suspiciousRegion
     };
   }, [loadPreview]);
 
-  const currentPageMeta =
-    normalizedPages.find((p) => p.page === activePage) || normalizedPages[0];
-  const pageWidth = currentPageMeta.width || 800;
-  const pageHeight = currentPageMeta.height || 1120;
+  const measureDrawnImage = useCallback(() => {
+    const wrapper = wrapperRef.current;
+    const img = imgRef.current;
+    if (!wrapper || !img) {
+      setDrawnRect(null);
+      return;
+    }
+    const wrapperRect = wrapper.getBoundingClientRect();
+    const imgRect = img.getBoundingClientRect();
+    const computedStyle = window.getComputedStyle(img);
+    const objectFit = computedStyle?.objectFit || 'contain';
 
-  const pageRegions = (suspiciousRegions || []).filter(
-    (region) => (region.page ?? 1) === activePage
+    const next = computeDrawnImageRect({
+      wrapperRect,
+      imgRect,
+      naturalWidth: img.naturalWidth,
+      naturalHeight: img.naturalHeight,
+      objectFit,
+    });
+    setDrawnRect(next);
+  }, []);
+
+  useEffect(() => {
+    if (blobState.loading || blobState.error || blobState.contentType.includes('pdf')) return undefined;
+
+    const rafId = window.requestAnimationFrame(measureDrawnImage);
+    const handleResize = () => measureDrawnImage();
+    window.addEventListener('resize', handleResize);
+
+    let resizeObserver = null;
+    if (typeof ResizeObserver !== 'undefined') {
+      resizeObserver = new ResizeObserver(() => measureDrawnImage());
+      if (wrapperRef.current) resizeObserver.observe(wrapperRef.current);
+      if (imgRef.current) resizeObserver.observe(imgRef.current);
+    }
+
+    // Recompute on theme/class changes (e.g. light/dark toggle)
+    let mutationObserver = null;
+    if (typeof MutationObserver !== 'undefined') {
+      mutationObserver = new MutationObserver(() => {
+        window.requestAnimationFrame(measureDrawnImage);
+      });
+      mutationObserver.observe(document.documentElement, {
+        attributes: true,
+        attributeFilter: ['class', 'data-theme'],
+      });
+    }
+
+    return () => {
+      window.cancelAnimationFrame(rafId);
+      window.removeEventListener('resize', handleResize);
+      if (resizeObserver) resizeObserver.disconnect();
+      if (mutationObserver) mutationObserver.disconnect();
+    };
+  }, [blobState.loading, blobState.error, blobState.contentType, blobState.url, measureDrawnImage]);
+
+  const currentPageMeta = hasRealPages
+    ? normalizedPages.find((p) => p.page === activePage) || normalizedPages[0]
+    : null;
+
+  const pageRegions = useMemo(() => {
+    const raw = (suspiciousRegions || []).filter(
+      (region) => (region.page ?? 1) === activePage
+    );
+    return mergeTouchingRegions(raw);
+  }, [suspiciousRegions, activePage]);
+
+  const refDims = useMemo(
+    () =>
+      resolveReferenceDimensions({
+        tampering,
+        pageMeta: currentPageMeta,
+        regions: pageRegions,
+      }),
+    [tampering, currentPageMeta, pageRegions]
   );
+
+  const needsReferenceForPixels = pageRegions.some((r) => !isFractionalBbox(r.bbox));
+  const cannotDisplayRegions =
+    pageRegions.length > 0 && needsReferenceForPixels && !refDims.hasReferenceSize;
 
   const isPdf = blobState.contentType.includes('pdf');
 
   return (
     <div className="rs-card p-6">
-      {normalizedPages.length > 1 && (
-        <div className="mb-4 flex items-center justify-between gap-3 border-b border-line pb-3">
-          <div className="inline-flex items-center gap-2 text-[14px] font-medium text-muted">
-            <FileText className="h-4 w-4" aria-hidden="true" />
-            <span>
-              Page {activePage} of {normalizedPages.length}
-            </span>
-          </div>
-          <div className="inline-flex items-center gap-1.5" role="group" aria-label="Receipt pages">
-            <button
-              type="button"
-              disabled={activePage <= 1}
-              onClick={() => {
-                setHoveredIdx(null);
-                setActivePage((p) => Math.max(1, p - 1));
-              }}
-              aria-label="Previous page"
-              className="inline-flex h-8 w-8 items-center justify-center rounded-[12px] border border-line bg-card text-ink hover:bg-soft disabled:opacity-40 transition-colors duration-150"
-            >
-              <ChevronLeft className="h-4 w-4" aria-hidden="true" />
-            </button>
-            {normalizedPages.map((pg) => (
+      <div className="mb-4 flex items-center justify-between gap-3 flex-wrap">
+        {normalizedPages.length > 1 ? (
+          <div className="flex items-center justify-between gap-3 flex-1">
+            <div className="inline-flex items-center gap-2 text-[14px] font-medium text-muted">
+              <FileText className="h-4 w-4" aria-hidden="true" />
+              <span>
+                Page {activePage} of {normalizedPages.length}
+              </span>
+            </div>
+            <div className="inline-flex items-center gap-1.5" role="group" aria-label="Receipt pages">
               <button
-                key={pg.page}
                 type="button"
+                disabled={activePage <= 1}
                 onClick={() => {
                   setHoveredIdx(null);
-                  setActivePage(pg.page);
+                  setActivePage((p) => Math.max(1, p - 1));
                 }}
-                aria-current={pg.page === activePage ? 'true' : undefined}
-                className={`h-8 min-w-[32px] px-2.5 rounded-[12px] text-[13px] font-semibold transition-colors duration-150 ${
-                  pg.page === activePage
-                    ? 'bg-primary text-white'
-                    : 'bg-card border border-line text-ink hover:bg-soft'
-                }`}
+                aria-label="Previous page"
+                className="inline-flex h-8 w-8 items-center justify-center rounded-[12px] border border-line bg-card text-ink hover:bg-soft disabled:opacity-40 transition-colors duration-150"
               >
-                {pg.page}
+                <ChevronLeft className="h-4 w-4" aria-hidden="true" />
               </button>
-            ))}
-            <button
-              type="button"
-              disabled={activePage >= normalizedPages.length}
-              onClick={() => {
-                setHoveredIdx(null);
-                setActivePage((p) => Math.min(normalizedPages.length, p + 1));
-              }}
-              aria-label="Next page"
-              className="inline-flex h-8 w-8 items-center justify-center rounded-[12px] border border-line bg-card text-ink hover:bg-soft disabled:opacity-40 transition-colors duration-150"
-            >
-              <ChevronRight className="h-4 w-4" aria-hidden="true" />
-            </button>
+              {normalizedPages.map((pg) => (
+                <button
+                  key={pg.page}
+                  type="button"
+                  onClick={() => {
+                    setHoveredIdx(null);
+                    setActivePage(pg.page);
+                  }}
+                  aria-current={pg.page === activePage ? 'true' : undefined}
+                  className={`h-8 min-w-[32px] px-2.5 rounded-[12px] text-[13px] font-semibold transition-colors duration-150 ${
+                    pg.page === activePage
+                      ? 'bg-primary text-white'
+                      : 'bg-card border border-line text-ink hover:bg-soft'
+                  }`}
+                >
+                  {pg.page}
+                </button>
+              ))}
+              <button
+                type="button"
+                disabled={activePage >= normalizedPages.length}
+                onClick={() => {
+                  setHoveredIdx(null);
+                  setActivePage((p) => Math.min(normalizedPages.length, p + 1));
+                }}
+                aria-label="Next page"
+                className="inline-flex h-8 w-8 items-center justify-center rounded-[12px] border border-line bg-card text-ink hover:bg-soft disabled:opacity-40 transition-colors duration-150"
+              >
+                <ChevronRight className="h-4 w-4" aria-hidden="true" />
+              </button>
+            </div>
           </div>
-        </div>
-      )}
+        ) : (
+          <span className="text-[13px] font-semibold text-muted">Uploaded receipt</span>
+        )}
 
-      <div className="relative w-full overflow-hidden rounded-[14px] border border-line bg-soft">
+        {!isPdf && pageRegions.length > 0 && !cannotDisplayRegions && (
+          <button
+            type="button"
+            aria-pressed={showRegions}
+            onClick={() => {
+              setHoveredIdx(null);
+              setShowRegions((prev) => !prev);
+            }}
+            className="rs-btn-secondary !py-1.5 !px-3 text-[12px]"
+          >
+            {showRegions ? (
+              <>
+                <EyeOff className="h-3.5 w-3.5" aria-hidden="true" />
+                Hide flagged areas ({pageRegions.length})
+              </>
+            ) : (
+              <>
+                <Eye className="h-3.5 w-3.5" aria-hidden="true" />
+                Show flagged areas ({pageRegions.length})
+              </>
+            )}
+          </button>
+        )}
+      </div>
+
+      <div
+        ref={wrapperRef}
+        className="relative w-full overflow-hidden rounded-[14px] border border-line bg-soft"
+      >
         {blobState.loading ? (
           <div className="aspect-[5/7] w-full p-6 flex flex-col justify-between animate-pulse">
             <div className="space-y-3">
@@ -172,65 +291,109 @@ export default function ReceiptPreview({ receiptId, pages = [], suspiciousRegion
           </object>
         ) : (
           <img
+            ref={imgRef}
             src={blobState.url}
             alt={`Uploaded receipt preview page ${activePage}`}
-            className="block w-full h-auto select-none"
+            onLoad={measureDrawnImage}
+            className="block w-full h-auto max-h-[820px] object-contain select-none"
           />
         )}
 
         {!blobState.loading &&
           !blobState.error &&
           !isPdf &&
-          pageRegions.map((region, idx) => {
-            const bbox = Array.isArray(region.bbox) ? region.bbox : null;
-            if (!bbox || bbox.length < 4) return null;
-            const [x1, y1, x2, y2] = bbox;
-            const leftPct = Math.max(0, Math.min(100, (x1 / pageWidth) * 100));
-            const topPct = Math.max(0, Math.min(100, (y1 / pageHeight) * 100));
-            const widthPct = Math.max(0, Math.min(100 - leftPct, ((x2 - x1) / pageWidth) * 100));
-            const heightPct = Math.max(0, Math.min(100 - topPct, ((y2 - y1) / pageHeight) * 100));
-            const isActive = hoveredIdx === idx;
-            const reasonText = region.reason || region.explanation || 'Flagged region';
+          showRegions &&
+          !cannotDisplayRegions &&
+          drawnRect &&
+          drawnRect.width > 0 &&
+          drawnRect.height > 0 && (
+            <div
+              aria-label="Flagged regions overlay"
+              style={{
+                left: `${drawnRect.left}px`,
+                top: `${drawnRect.top}px`,
+                width: `${drawnRect.width}px`,
+                height: `${drawnRect.height}px`,
+              }}
+              className="absolute pointer-events-none"
+            >
+              {pageRegions.map((region, idx) => {
+                const scaled = scaleRegionToRenderedBox(region, {
+                  referenceWidth: refDims.width,
+                  referenceHeight: refDims.height,
+                  drawnWidth: drawnRect.width,
+                  drawnHeight: drawnRect.height,
+                });
+                if (!scaled) return null;
 
-            return (
-              <div
-                key={`${activePage}-${idx}`}
-                style={{
-                  left: `${leftPct}%`,
-                  top: `${topPct}%`,
-                  width: `${widthPct}%`,
-                  height: `${heightPct}%`,
-                }}
-                className="absolute"
-              >
-                <button
-                  type="button"
-                  onMouseEnter={() => setHoveredIdx(idx)}
-                  onMouseLeave={() => setHoveredIdx(null)}
-                  onFocus={() => setHoveredIdx(idx)}
-                  onBlur={() => setHoveredIdx(null)}
-                  onClick={() => setHoveredIdx((curr) => (curr === idx ? null : idx))}
-                  aria-label={reasonText}
-                  className="h-full w-full rounded-[6px] border-2 border-[var(--dot-red)] bg-[var(--dot-red)]/15 hover:bg-[var(--dot-red)]/25 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary transition-colors duration-150 cursor-pointer"
-                />
-                {isActive && reasonText && (
+                const isActive = hoveredIdx === idx;
+                const reasonText =
+                  region.reason || region.explanation || 'Flagged visual irregularity';
+                const indLabel = region.indicator
+                  ? String(region.indicator).replace(/_/g, ' ')
+                  : null;
+                const scoreVal = region.score ?? region.severity ?? null;
+
+                return (
                   <div
-                    role="tooltip"
-                    className="absolute z-20 bottom-full right-0 mb-2 w-60 max-w-[80vw] rounded-[12px] bg-ink px-3 py-2 text-[12px] leading-[17px] font-medium text-card shadow-lg pointer-events-none"
+                    key={`${activePage}-${idx}`}
+                    style={{
+                      left: `${scaled.left}px`,
+                      top: `${scaled.top}px`,
+                      width: `${scaled.width}px`,
+                      height: `${scaled.height}px`,
+                    }}
+                    className="absolute pointer-events-auto"
                   >
-                    {reasonText}
+                    <button
+                      type="button"
+                      onMouseEnter={() => setHoveredIdx(idx)}
+                      onMouseLeave={() => setHoveredIdx(null)}
+                      onFocus={() => setHoveredIdx(idx)}
+                      onBlur={() => setHoveredIdx(null)}
+                      onClick={() => setHoveredIdx((curr) => (curr === idx ? null : idx))}
+                      aria-label={indLabel ? `${indLabel}: ${reasonText}` : reasonText}
+                      className="h-full w-full rounded-[6px] border-2 border-[var(--dot-red)] bg-[var(--dot-red)]/15 hover:bg-[var(--dot-red)]/25 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary transition-colors duration-150 cursor-pointer"
+                    />
+                    {isActive && reasonText && (
+                      <div
+                        role="tooltip"
+                        className="absolute z-20 bottom-full left-1/2 -translate-x-1/2 mb-2 w-64 max-w-[80vw] rounded-[12px] bg-ink px-3 py-2 text-[12px] leading-[17px] font-medium text-card shadow-lg pointer-events-none"
+                      >
+                        {indLabel && (
+                          <p className="font-bold uppercase tracking-wide text-[11px] mb-0.5">
+                            {indLabel}
+                            {scoreVal !== null && scoreVal !== undefined
+                              ? ` · Score ${scoreVal}`
+                              : ''}
+                          </p>
+                        )}
+                        <p>{reasonText}</p>
+                      </div>
+                    )}
                   </div>
-                )}
-              </div>
-            );
-          })}
+                );
+              })}
+            </div>
+          )}
       </div>
 
-      {pageRegions.length > 0 && (
-        <p className="mt-3 text-[13px] text-muted">
-          Hover or select a red-outlined area to inspect why it was flagged.
+      {!blobState.loading && !blobState.error && !isPdf && cannotDisplayRegions && (
+        <p className="mt-3 text-[13px] font-medium text-[var(--warning-text)]">
+          Flagged areas can&apos;t be displayed for this receipt.
         </p>
       )}
+
+      {!blobState.loading &&
+        !blobState.error &&
+        !isPdf &&
+        showRegions &&
+        !cannotDisplayRegions &&
+        pageRegions.length > 0 && (
+          <p className="mt-3 text-[13px] text-muted">
+            Hover or focus a red-outlined area to inspect why it was flagged.
+          </p>
+        )}
     </div>
   );
 }

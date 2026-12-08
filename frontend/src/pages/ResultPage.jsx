@@ -1,42 +1,66 @@
-import { useCallback, useEffect, useState } from 'react';
-import { Link, useParams } from 'react-router-dom';
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { Link, useNavigate, useParams } from 'react-router-dom';
 import {
+  AlertTriangle,
   Check,
   CheckCircle2,
-  ClipboardCheck,
+  Clock,
   Copy,
   Download,
   HelpCircle,
   Loader2,
+  MoreVertical,
   RotateCcw,
+  ShieldAlert,
+  Trash2,
 } from 'lucide-react';
 import AppShell from '../components/AppShell';
 import StatusPill from '../components/StatusPill';
+import DecisionModal from '../components/DecisionModal';
+import DecisionStatusBadges from '../components/DecisionStatusBadges';
+import { CheckedOnCell, ReceiptDateCell, ReviewedByLine } from '../components/ReceiptDates';
 import RiskScoreRing from '../components/RiskScoreRing';
 import ReceiptPreview from '../components/ReceiptPreview';
 import ErrorBanner from '../components/ErrorBanner';
-import ReviewModal from '../components/ReviewModal';
+import DuplicateCompareCard from '../components/DuplicateCompareCard';
+import DuplicateDecisionModal from '../components/DuplicateDecisionModal';
+import ConfirmDeleteDialog from '../components/ConfirmDeleteDialog';
 import {
   confirmReceiptCurrency,
+  deleteReceipt,
   downloadAuditReport,
+  getAuditLogs,
   getReceipt,
-  reviewReceipt,
+  restoreReceipt,
+  submitDuplicateDecision,
+  submitReceiptDecision,
+  undoDuplicateDecision,
+  undoReceiptDecision,
 } from '../services/api';
 import {
   formatMoney,
-  formatReceiptDate,
   getFieldInfo,
   guessLikelyCurrency,
   normalizeCurrencyCode,
 } from '../utils/formatters';
+import { formatReviewedDateShort } from '../utils/formatDate';
+import {
+  DUPLICATE_UNAVAILABLE_MESSAGE,
+  formatShortReceiptId,
+  formatUploadTimestamp,
+  getDisplayReceiptSummary,
+  getUnifiedDuplicateView,
+  isMissingDuplicateEndpointError,
+  normalizeDuplicateInfo,
+} from '../utils/duplicateHelpers';
 import {
   DOT_COLORS,
+  extractReceiptDecision,
+  formatActorName,
   getCheckStatusBadge,
   getFlagReasonDisplay,
   getLowConfidenceFields,
-  getOverallDuplicateStatus,
-  getReviewStatusBadge,
-  getRiskLevelBadge,
+  isMissingDecisionEndpointError,
   normalizeIntegritySignals,
 } from '../utils/statusMappings';
 import { useAuth } from '../context/AuthContext';
@@ -58,22 +82,81 @@ function DetailValue({ field, formatter }) {
   );
 }
 
-function DuplicateRow({ label, entry }) {
-  const badge = getCheckStatusBadge(entry?.status || 'NOT_CHECKED');
-  const matchedId = entry?.matched_receipt_id;
+const AUDIT_ACTION_LABELS = {
+  UPLOADED: 'Uploaded',
+  IMPORTED: 'Imported',
+  DECISION_AUTO: 'Auto-decision',
+  APPROVED: 'Approved',
+  REJECTED: 'Rejected',
+  REOPENED: 'Reopened',
+  DECISION_UNDONE: 'Decision undone',
+  CURRENCY_CONFIRMED: 'Currency confirmed',
+  DUPLICATE_CONFIRMED: 'Marked duplicate',
+  DUPLICATE_DISMISSED: 'Dismissed duplicate',
+  DUPLICATE_UNDONE: 'Duplicate decision undone',
+  PAID_OUT: 'Marked paid',
+  DELETED: 'Moved to Recently deleted',
+  RESTORED: 'Restored',
+  PERMANENTLY_DELETED: 'Deleted forever',
+  PURGED: 'Purged after retention',
+};
+
+function DuplicateRow({ row, onRestoreDeletedMatch, restoringMatchId = null }) {
+  const {
+    label,
+    badge,
+    matchedId,
+    shortId,
+    matchedReceiptDeleted,
+    permanentlyDeleted,
+    detailText,
+  } = row;
 
   return (
     <div className="py-3.5 flex items-center justify-between gap-3 flex-wrap">
       <div className="min-w-0">
         <p className="text-[14px] font-medium text-ink">{label}</p>
-        {matchedId && (
+        {detailText && (
+          <p className="mt-0.5 text-[13px] text-muted">{detailText}</p>
+        )}
+        {matchedId && permanentlyDeleted && (
+          <p className="mt-0.5 text-[13px] text-muted">
+            Matched receipt: permanently deleted ({shortId || formatShortReceiptId(matchedId)})
+          </p>
+        )}
+        {matchedId && matchedReceiptDeleted && !permanentlyDeleted && (
+          <div className="mt-0.5 flex items-center gap-2 flex-wrap text-[13px] text-muted">
+            <span>
+              Matched receipt:{' '}
+              <Link
+                to={`/receipts/${matchedId}`}
+                className="font-semibold text-primary dark:text-active-nav-text hover:underline"
+              >
+                {shortId || formatShortReceiptId(matchedId)}
+              </Link>{' '}
+              (in Recently deleted)
+            </span>
+            {onRestoreDeletedMatch && (
+              <button
+                type="button"
+                disabled={restoringMatchId === matchedId}
+                onClick={() => onRestoreDeletedMatch(matchedId)}
+                className="inline-flex items-center gap-1 rounded-[8px] border border-line bg-card px-2 py-0.5 text-[12px] font-semibold text-ink hover:bg-soft disabled:opacity-50"
+              >
+                <RotateCcw className="h-3 w-3" aria-hidden="true" />
+                Restore
+              </button>
+            )}
+          </div>
+        )}
+        {matchedId && !permanentlyDeleted && !matchedReceiptDeleted && (
           <p className="mt-0.5 text-[13px] text-muted">
             Matched receipt:{' '}
             <Link
               to={`/receipts/${matchedId}`}
               className="font-semibold text-primary dark:text-active-nav-text hover:underline"
             >
-              {matchedId}
+              {shortId || formatShortReceiptId(matchedId)}
             </Link>
           </p>
         )}
@@ -85,6 +168,7 @@ function DuplicateRow({ label, entry }) {
 
 export default function ResultPage() {
   const { id } = useParams();
+  const navigate = useNavigate();
   const { user } = useAuth();
   const { showToast } = useToast();
   const [data, setData] = useState(null);
@@ -97,9 +181,49 @@ export default function ResultPage() {
   const [selectedCurrencyInput, setSelectedCurrencyInput] = useState('');
   const [confirmingCurrency, setConfirmingCurrency] = useState(false);
   const [currencyServerNotice, setCurrencyServerNotice] = useState('');
-  const [reviewModalOpen, setReviewModalOpen] = useState(false);
-  const [submittingReview, setSubmittingReview] = useState(false);
+  const [decisionModal, setDecisionModal] = useState({
+    open: false,
+    mode: 'approved',
+    noteRequired: false,
+  });
+  const [decisionSubmitting, setDecisionSubmitting] = useState(null); // 'approve' | 'reject' | 'reopen' | 'undo' | null
+  const [decisionModalError, setDecisionModalError] = useState('');
+  const [decisionActionError, setDecisionActionError] = useState('');
   const [activeTooltipIdx, setActiveTooltipIdx] = useState(null);
+  const [matchedReceiptsMap, setMatchedReceiptsMap] = useState(() => new Map());
+  const [dupModalState, setDupModalState] = useState({
+    open: false,
+    mode: 'confirm_duplicate',
+    match: null,
+  });
+  const [dupActionLoading, setDupActionLoading] = useState(null);
+  const [dupActionError, setDupActionError] = useState('');
+  const [dupModalError, setDupModalError] = useState('');
+  const [deleteConfirmOpen, setDeleteConfirmOpen] = useState(false);
+  const [deleting, setDeleting] = useState(false);
+  const [restoringReceipt, setRestoringReceipt] = useState(false);
+  const [restoringMatchId, setRestoringMatchId] = useState(null);
+  const [auditHistory, setAuditHistory] = useState([]);
+  const [moreActionsOpen, setMoreActionsOpen] = useState(false);
+  const moreActionsRef = useRef(null);
+
+  useEffect(() => {
+    if (!moreActionsOpen) return undefined;
+    const onDocClick = (e) => {
+      if (moreActionsRef.current && !moreActionsRef.current.contains(e.target)) {
+        setMoreActionsOpen(false);
+      }
+    };
+    const onKeyDown = (e) => {
+      if (e.key === 'Escape') setMoreActionsOpen(false);
+    };
+    document.addEventListener('mousedown', onDocClick);
+    document.addEventListener('keydown', onKeyDown);
+    return () => {
+      document.removeEventListener('mousedown', onDocClick);
+      document.removeEventListener('keydown', onKeyDown);
+    };
+  }, [moreActionsOpen]);
 
   const loadReceipt = useCallback(async () => {
     setLoading(true);
@@ -107,11 +231,41 @@ export default function ResultPage() {
     setReportError(false);
     setChangingCurrency(false);
     setCurrencyServerNotice('');
+    setDupActionError('');
     try {
-      const res = await getReceipt(id);
+      const [res, auditRes] = await Promise.all([
+        getReceipt(id),
+        getAuditLogs({ receiptId: id, pageSize: 25 }).catch(() => null),
+      ]);
       setData(res);
+      setAuditHistory(Array.isArray(auditRes?.items) ? auditRes.items : []);
       const sym = res?.receipt?.currency_symbol ?? res?.currency_symbol ?? null;
       setSelectedCurrencyInput(guessLikelyCurrency(sym));
+
+      // Best-effort fetch of matched receipt summaries when backend omits embedded summary fields
+      const baseDup = normalizeDuplicateInfo(res);
+      const idsNeedingSummary = baseDup.matches
+        .filter(
+          (m) =>
+            !m.permanentlyDeleted &&
+            !m.summary?.merchant &&
+            m.matched_receipt_id &&
+            m.matched_receipt_id !== id
+        )
+        .map((m) => m.matched_receipt_id);
+      if (idsNeedingSummary.length > 0) {
+        Promise.allSettled(idsNeedingSummary.map((mid) => getReceipt(mid))).then((results) => {
+          const map = new Map();
+          results.forEach((r) => {
+            if (r.status === 'fulfilled' && r.value?.receipt_id) {
+              map.set(r.value.receipt_id, r.value);
+            }
+          });
+          if (map.size > 0) {
+            setMatchedReceiptsMap(map);
+          }
+        });
+      }
     } catch (err) {
       console.error('Failed to load receipt detail:', err);
       setLoadError({
@@ -158,49 +312,126 @@ export default function ResultPage() {
     }
   }
 
-  async function handleReviewDecision(decision, note = '') {
-    if (!data || submittingReview) return;
-    const prevSnapshot = data;
-    const isUndo = decision === 'pending' || decision === null;
-    const optimisticPatch = isUndo
-      ? { review_status: null, reviewed_by: null, reviewed_at: null, review_note: null }
-      : {
-          review_status: decision,
-          reviewed_by: user?.email || user?.displayName || user?.uid || 'you',
-          reviewed_at: new Date().toISOString(),
-          review_note: note?.trim() || null,
-        };
+  async function handleConfirmDelete() {
+    if (!data?.receipt_id || deleting) return;
+    const deletedId = data.receipt_id;
+    setDeleting(true);
+    try {
+      await deleteReceipt(deletedId);
+      setDeleteConfirmOpen(false);
+      showToast('Moved to Recently deleted', 'success', {
+        duration: 6000,
+        actionLabel: 'Undo',
+        onAction: async () => {
+          try {
+            await restoreReceipt(deletedId);
+            showToast('Restored');
+            navigate(`/receipts/${deletedId}`);
+          } catch (err) {
+            showToast(err?.message || 'Could not restore receipt.', 'error');
+          }
+        },
+        secondaryActionLabel: 'View',
+        onSecondaryAction: () => navigate('/deleted'),
+      });
+      navigate('/receipts', { replace: true });
+    } catch (err) {
+      showToast(err?.message || 'Failed to delete receipt.', 'error');
+    } finally {
+      setDeleting(false);
+    }
+  }
 
-    setSubmittingReview(true);
-    setData((curr) => (curr ? { ...curr, ...optimisticPatch } : curr));
+  async function handleRestoreThisReceipt() {
+    if (!data?.receipt_id || restoringReceipt) return;
+    setRestoringReceipt(true);
+    try {
+      await restoreReceipt(data.receipt_id);
+      showToast('Restored');
+      await loadReceipt();
+    } catch (err) {
+      showToast(err?.message || 'Could not restore receipt.', 'error');
+    } finally {
+      setRestoringReceipt(false);
+    }
+  }
+
+  async function handleRestoreDeletedMatch(matchedId) {
+    if (!matchedId || restoringMatchId) return;
+    setRestoringMatchId(matchedId);
+    try {
+      await restoreReceipt(matchedId);
+      showToast('Restored');
+      await loadReceipt();
+    } catch (err) {
+      showToast(err?.message || 'Could not restore receipt.', 'error');
+    } finally {
+      setRestoringMatchId(null);
+    }
+  }
+
+  async function handleUndoDecision() {
+    if (!data || decisionSubmitting) return;
+    setDecisionSubmitting('undo');
+    setDecisionActionError('');
+    try {
+      await undoReceiptDecision(data.receipt_id);
+      const refreshed = await getReceipt(data.receipt_id);
+      setData(refreshed);
+      showToast('Decision undone.');
+    } catch (err) {
+      console.error('Failed to undo receipt decision:', err);
+      const msg = isMissingDecisionEndpointError(err)
+        ? 'Not available on the server yet'
+        : err?.message || 'Could not undo decision right now.';
+      setDecisionActionError(msg);
+      showToast(msg, 'error');
+    } finally {
+      setDecisionSubmitting(null);
+    }
+  }
+
+  async function handleSubmitDecision({ decision, note = '' }) {
+    if (!data || decisionSubmitting) return;
+    const key =
+      decision === 'approved' ? 'approve' : decision === 'rejected' ? 'reject' : 'reopen';
+    setDecisionSubmitting(key);
+    setDecisionModalError('');
+    setDecisionActionError('');
 
     try {
-      const updated = await reviewReceipt(data.receipt_id, decision, note);
-      setData((curr) =>
-        curr
-          ? {
-              ...curr,
-              review_status: updated.review_status ?? null,
-              reviewed_by: updated.reviewed_by ?? null,
-              reviewed_at: updated.reviewed_at ?? null,
-              review_note: updated.review_note ?? null,
-            }
-          : curr
-      );
-      setReviewModalOpen(false);
-      showToast(
-        isUndo
-          ? 'Review cleared; receipt reopened.'
-          : decision === 'approved'
-          ? 'Receipt marked as approved.'
-          : 'Receipt marked as rejected.'
-      );
+      await submitReceiptDecision(data.receipt_id, { decision, note });
+      const refreshed = await getReceipt(data.receipt_id);
+      setData(refreshed);
+      setDecisionModal({ open: false, mode: 'approved', noteRequired: false });
+
+      const msg =
+        decision === 'approved'
+          ? 'Receipt approved.'
+          : decision === 'rejected'
+          ? 'Receipt rejected.'
+          : 'Receipt reopened for review.';
+      showToast(msg, 'success', {
+        duration: 10000,
+        actionLabel: 'Undo',
+        onAction: handleUndoDecision,
+      });
     } catch (err) {
-      console.error('Failed to save receipt review:', err);
-      setData(prevSnapshot);
-      showToast(err?.message || 'Could not update review status. Please try again.', 'error');
+      console.error('Failed to save receipt decision:', err);
+      if (isMissingDecisionEndpointError(err)) {
+        setDecisionModal({ open: false, mode: 'approved', noteRequired: false });
+        showToast('Not available on the server yet', 'error');
+      } else {
+        const msg = err?.message || 'Could not save decision right now.';
+        if (decisionModal.open) {
+          setDecisionModalError(msg);
+        } else {
+          setDecisionActionError(msg);
+          showToast(msg, 'error');
+        }
+      }
     } finally {
-      setSubmittingReview(false);
+      setDecisionSubmitting(null);
     }
   }
 
@@ -245,6 +476,75 @@ export default function ResultPage() {
       showToast(msg, 'error');
     } finally {
       setConfirmingCurrency(false);
+    }
+  }
+
+  async function handleUndoDuplicate() {
+    if (!data || dupActionLoading) return;
+    setDupActionLoading('undo');
+    setDupActionError('');
+    try {
+      await undoDuplicateDecision(data.receipt_id);
+      const refreshed = await getReceipt(data.receipt_id);
+      setData(refreshed);
+      showToast('Duplicate decision undone.');
+    } catch (err) {
+      console.error('Failed to undo duplicate decision:', err);
+      if (isMissingDuplicateEndpointError(err)) {
+        showToast(DUPLICATE_UNAVAILABLE_MESSAGE, 'error');
+      } else {
+        const msg = err?.message || 'Could not undo duplicate decision right now.';
+        setDupActionError(msg);
+        showToast(msg, 'error');
+      }
+    } finally {
+      setDupActionLoading(null);
+    }
+  }
+
+  async function handleDuplicateDecisionSubmit({ decision, original_id, note }) {
+    if (!data || dupActionLoading) return;
+    const actionKey = decision === 'duplicate' ? 'confirm' : 'dismiss';
+    setDupActionLoading(actionKey);
+    setDupModalError('');
+    setDupActionError('');
+
+    try {
+      await submitDuplicateDecision(data.receipt_id, {
+        decision,
+        original_id: decision === 'duplicate' ? original_id : original_id || null,
+        note,
+      });
+      const refreshed = await getReceipt(data.receipt_id);
+      setData(refreshed);
+      setDupModalState({ open: false, mode: 'confirm_duplicate', match: null });
+
+      if (decision === 'duplicate') {
+        const shortOrig = original_id ? `#${String(original_id).slice(0, 6)}` : '';
+        showToast(
+          shortOrig ? `Marked as duplicate of ${shortOrig}.` : 'Marked as duplicate.',
+          'success',
+          {
+            duration: 10000,
+            actionLabel: 'Undo',
+            onAction: handleUndoDuplicate,
+          }
+        );
+      } else {
+        showToast('Marked as not a duplicate.');
+      }
+    } catch (err) {
+      console.error('Failed to submit duplicate decision:', err);
+      if (isMissingDuplicateEndpointError(err)) {
+        setDupModalState({ open: false, mode: 'confirm_duplicate', match: null });
+        showToast(DUPLICATE_UNAVAILABLE_MESSAGE, 'error');
+      } else {
+        setDupModalError(
+          err?.message || 'Could not save duplicate decision right now. Please try again.'
+        );
+      }
+    } finally {
+      setDupActionLoading(null);
     }
   }
 
@@ -294,7 +594,6 @@ export default function ResultPage() {
 
   const receipt = data.receipt || {};
   const merchantInfo = getFieldInfo(receipt.merchant);
-  const dateInfo = getFieldInfo(receipt.date);
   const totalInfo = getFieldInfo(receipt.total);
   const detectedCurrency = normalizeCurrencyCode(
     getFieldInfo(receipt.currency).value ?? data.currency ?? null
@@ -309,30 +608,37 @@ export default function ResultPage() {
     formatMoney(val, activeCurrency, { printedSymbol: currencySymbol });
   const items = Array.isArray(receipt.items) ? receipt.items : [];
   const verification = data.verification || {};
-  const duplicate = verification.duplicate || {};
+  const dupView = getUnifiedDuplicateView(data, matchedReceiptsMap);
+  const duplicateInfo = dupView.dupInfo;
+  const currentSummary = getDisplayReceiptSummary(data);
+  const decisionInfo = extractReceiptDecision(data);
+  const approveBlockedByDuplicate = duplicateInfo.isUnresolved;
   const tampering = data.tampering_analysis || {};
   const risk = data.risk || {};
-  const riskBadge = getRiskLevelBadge(risk.level);
-  const reviewBadge = getReviewStatusBadge(data.review_status);
-  const isReviewed = Boolean(reviewBadge);
-  const reviewerName =
-    data.reviewed_by &&
-    user &&
-    (data.reviewed_by === user.email ||
-      data.reviewed_by === user.displayName ||
-      data.reviewed_by === user.uid)
-      ? 'you'
-      : data.reviewed_by;
+  const decActorName = formatActorName(decisionInfo.decidedBy, user);
+  const decDateLabel = decisionInfo.decidedAt ? formatReviewedDateShort(decisionInfo.decidedAt) : '';
 
-  const dupStatus = getOverallDuplicateStatus(duplicate);
-  const duplicateExplanation =
-    dupStatus === 'MATCH'
-      ? 'Matching receipt already exists in your records.'
-      : dupStatus === 'POTENTIAL_MATCH'
-      ? 'Visually similar receipt found; confirm before approving.'
-      : dupStatus === 'PASS' || dupStatus === 'CLEAR'
-      ? 'No matching prior submissions detected.'
-      : 'Duplicate comparison did not run.';
+  let decisionLifecycleText = '';
+  if (decisionInfo.isOverridden) {
+    decisionLifecycleText = `Overridden by ${decActorName}${decDateLabel ? ` on ${decDateLabel}` : ''}`;
+  } else if (decisionInfo.finalDecision === 'passed' && decisionInfo.decisionSource === 'system') {
+    decisionLifecycleText = 'Passed automatically';
+  } else if (decisionInfo.finalDecision === 'rejected' && decisionInfo.decisionSource === 'system') {
+    decisionLifecycleText = 'Rejected automatically';
+  } else if (decisionInfo.decisionSource === 'user') {
+    decisionLifecycleText = `${
+      decisionInfo.finalDecision === 'passed'
+        ? 'Approved'
+        : decisionInfo.finalDecision === 'rejected'
+        ? 'Rejected'
+        : 'Reopened'
+    } by ${decActorName}${decDateLabel ? ` on ${decDateLabel}` : ''}`;
+  }
+
+  const isDeleted = Boolean(data.deleted_at);
+  const daysLeft = data.days_left ?? 0;
+
+  const duplicateExplanation = dupView.checklistExplanation;
 
   const requiredMissing = verification.required_fields?.missing_fields || [];
   const requiredExplanation =
@@ -386,13 +692,18 @@ export default function ResultPage() {
     },
     {
       label: 'Duplicate check',
-      badge: getCheckStatusBadge(dupStatus),
+      badge: dupView.checklistBadge,
       explanation: duplicateExplanation,
     },
     {
       label: 'Required details',
       badge: getCheckStatusBadge(verification.required_fields?.status),
       explanation: requiredExplanation,
+    },
+    {
+      label: 'Receipt date',
+      badge: getCheckStatusBadge(verification.date?.status),
+      explanation: verification.date?.message || 'Date validation ran.',
     },
     {
       label: 'Image check',
@@ -406,13 +717,53 @@ export default function ResultPage() {
   const lowConfidenceFields = getLowConfidenceFields(receipt);
   const checklistAllPassed =
     checks.every((c) => c.badge.tone === 'green') &&
-    duplicate.exact_file?.status !== 'MATCH' &&
-    duplicate.transaction?.status !== 'MATCH';
-  const flagSignals = Array.isArray(risk.reasons)
-    ? risk.reasons.map((r) =>
-        getFlagReasonDisplay(r, { tamperingStatus: tampering.status, breakdown: risk.breakdown })
+    !dupView.hasAnyMatch;
+  const decisionReasonItems =
+    decisionInfo.decisionReasons.length > 0
+      ? decisionInfo.decisionReasons.map((r) => {
+          const disp = getFlagReasonDisplay(r.reason, {
+            tamperingStatus: tampering.status,
+            reasonKey: r.key,
+            deletedAt: r.deleted_at,
+          });
+          return {
+            key: r.key,
+            text: disp.text,
+            points: r.points,
+            tooltip: disp.tooltip,
+          };
+        })
+      : Array.isArray(risk.reasons)
+      ? risk.reasons.map((r) =>
+          getFlagReasonDisplay(r, { tamperingStatus: tampering.status, breakdown: risk.breakdown })
+        )
+      : [];
+
+  const hasNonCleanSignal = decisionReasonItems.some(
+    (sig) =>
+      sig.key !== 'clean_pass' &&
+      !String(sig.text || '').toLowerCase().includes('no significant issues were detected')
+  );
+  const visibleReasonItems = hasNonCleanSignal
+    ? decisionReasonItems.filter(
+        (sig) =>
+          !String(sig.text || '').toLowerCase().includes('no significant issues were detected')
       )
-    : [];
+    : decisionReasonItems;
+  const recommendationText =
+    hasNonCleanSignal &&
+    String(data.recommendation || '')
+      .toLowerCase()
+      .includes('no significant issues were detected')
+      ? ''
+      : data.recommendation;
+  const isHumanReviewed =
+    decisionInfo.decisionSource === 'user' ||
+    data.review_status === 'approved' ||
+    data.review_status === 'rejected';
+  const signalsSectionHeading = isHumanReviewed
+    ? 'Flag signals (resolved by review)'
+    : 'Why this decision';
 
   const titleText =
     merchantInfo.status === 'MISSING' || !merchantInfo.value
@@ -420,64 +771,160 @@ export default function ResultPage() {
       : merchantInfo.value;
 
   const subtitleNode = (
-    <div className="flex items-center gap-3 flex-wrap">
-      <span>Date: {formatReceiptDate(dateInfo.value) || 'Not found'}</span>
-      <span aria-hidden="true">·</span>
-      <button
-        type="button"
-        onClick={handleCopyId}
-        aria-label="Copy receipt ID"
-        className="inline-flex items-center gap-1.5 rounded-full border border-line bg-card px-3 py-0.5 text-[12px] font-mono font-semibold text-ink hover:bg-soft transition-colors duration-150"
-      >
-        <span>ID: {data.receipt_id}</span>
-        {copiedId ? (
-          <Check className="h-3.5 w-3.5 text-[var(--dot-green)]" aria-hidden="true" />
-        ) : (
-          <Copy className="h-3.5 w-3.5 text-muted" aria-hidden="true" />
+    <div className="space-y-1">
+      <div className="flex items-center gap-3 flex-wrap">
+        <span className="inline-flex items-center gap-1.5">
+          <span>Receipt date:</span>
+          <ReceiptDateCell item={data} />
+        </span>
+        <span aria-hidden="true">·</span>
+        <span className="inline-flex items-center gap-1.5">
+          <span>Checked on:</span>
+          <CheckedOnCell item={data} className="text-ink font-medium" />
+        </span>
+        <span aria-hidden="true">·</span>
+        <button
+          type="button"
+          onClick={handleCopyId}
+          aria-label="Copy receipt ID"
+          className="inline-flex items-center gap-1.5 rounded-full border border-line bg-card px-3 py-0.5 text-[12px] font-mono font-semibold text-ink hover:bg-soft transition-colors duration-150"
+        >
+          <span>ID: {data.receipt_id}</span>
+          {copiedId ? (
+            <Check className="h-3.5 w-3.5 text-[var(--dot-green)]" aria-hidden="true" />
+          ) : (
+            <Copy className="h-3.5 w-3.5 text-muted" aria-hidden="true" />
+          )}
+        </button>
+        {merchantInfo.status === 'LOW_CONFIDENCE' && (
+          <StatusPill label="Low confidence" tone="amber" showDot />
         )}
-      </button>
-      {merchantInfo.status === 'LOW_CONFIDENCE' && (
-        <StatusPill label="Low confidence" tone="amber" showDot />
-      )}
+      </div>
+      <ReviewedByLine item={data} currentUser={user} className="text-[12px]" />
     </div>
   );
 
-  const headerActions = (
+  const headerActions = isDeleted ? null : (
     <div className="flex items-center gap-2.5 flex-wrap">
-      {isReviewed ? (
+      {decisionInfo.finalDecision === 'needs_review' && (
+        <>
+          <span
+            title={approveBlockedByDuplicate ? 'Resolve the duplicate first' : undefined}
+            className="inline-flex shrink-0"
+          >
+            <button
+              type="button"
+              disabled={Boolean(decisionSubmitting) || approveBlockedByDuplicate}
+              title={approveBlockedByDuplicate ? 'Resolve the duplicate first' : undefined}
+              onClick={() => {
+                setDecisionModalError('');
+                setDecisionModal({ open: true, mode: 'approved', noteRequired: false });
+              }}
+              className="inline-flex items-center gap-2 rounded-[12px] bg-[var(--dot-green)] px-4 py-2.5 text-[14px] font-semibold text-white hover:opacity-95 transition-opacity focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary disabled:opacity-50 disabled:cursor-not-allowed"
+            >
+              {decisionSubmitting === 'approve' ? (
+                <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
+              ) : (
+                <CheckCircle2 className="h-4 w-4" aria-hidden="true" />
+              )}
+              Approve
+            </button>
+          </span>
+          <button
+            type="button"
+            disabled={Boolean(decisionSubmitting)}
+            onClick={() => {
+              setDecisionModalError('');
+              setDecisionModal({ open: true, mode: 'rejected', noteRequired: false });
+            }}
+            className="inline-flex items-center gap-2 rounded-[12px] border border-[var(--dot-red)]/40 bg-[var(--danger-bg)] px-4 py-2.5 text-[14px] font-semibold text-[var(--danger-text)] hover:opacity-95 transition-opacity focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary disabled:opacity-50"
+          >
+            {decisionSubmitting === 'reject' ? (
+              <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
+            ) : (
+              <ShieldAlert className="h-4 w-4" aria-hidden="true" />
+            )}
+            Reject
+          </button>
+        </>
+      )}
+
+      {decisionInfo.finalDecision === 'rejected' && (
         <button
           type="button"
-          disabled={submittingReview}
-          onClick={() => handleReviewDecision('pending')}
+          disabled={Boolean(decisionSubmitting)}
+          onClick={() => {
+            setDecisionModalError('');
+            setDecisionModal({ open: true, mode: 'approved', noteRequired: true });
+          }}
           className="rs-btn-secondary shrink-0"
         >
-          {submittingReview ? (
+          {decisionSubmitting === 'approve' && (
+            <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
+          )}
+          Review anyway
+        </button>
+      )}
+
+      {decisionInfo.finalDecision === 'passed' && (
+        <button
+          type="button"
+          disabled={Boolean(decisionSubmitting)}
+          onClick={() => handleSubmitDecision({ decision: 'needs_review' })}
+          className="rs-btn-secondary shrink-0"
+        >
+          {decisionSubmitting === 'reopen' ? (
             <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
           ) : (
             <RotateCcw className="h-4 w-4" aria-hidden="true" />
           )}
-          Undo review
-        </button>
-      ) : (
-        <button
-          type="button"
-          disabled={submittingReview}
-          onClick={() => setReviewModalOpen(true)}
-          className="rs-btn-primary shrink-0"
-        >
-          <ClipboardCheck className="h-4 w-4" aria-hidden="true" />
-          Mark as reviewed
+          Reopen
         </button>
       )}
+
       <button
         type="button"
-        disabled={downloading}
+        disabled={downloading || deleting}
         onClick={handleDownloadReport}
         className="rs-btn-secondary shrink-0"
       >
         <Download className="h-4 w-4" aria-hidden="true" />
         {downloading ? 'Preparing report...' : 'Download report'}
       </button>
+
+      <div ref={moreActionsRef} className="relative shrink-0">
+        <button
+          type="button"
+          aria-label="More actions"
+          aria-expanded={moreActionsOpen}
+          aria-haspopup="menu"
+          onClick={() => setMoreActionsOpen((v) => !v)}
+          className="h-10 w-10 rounded-[12px] border border-line bg-card text-muted hover:text-ink hover:bg-soft inline-flex items-center justify-center transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary"
+        >
+          <MoreVertical className="h-4 w-4" aria-hidden="true" />
+        </button>
+        {moreActionsOpen && (
+          <div
+            role="menu"
+            aria-label="More receipt actions"
+            className="absolute right-0 mt-1.5 w-44 rounded-[12px] border border-line bg-card shadow-lg p-1 z-30"
+          >
+            <button
+              type="button"
+              role="menuitem"
+              disabled={deleting}
+              onClick={() => {
+                setMoreActionsOpen(false);
+                setDeleteConfirmOpen(true);
+              }}
+              className="w-full flex items-center gap-2 rounded-[8px] px-3 py-2 text-[13px] font-semibold text-[var(--danger-text)] hover:bg-[var(--danger-bg)] disabled:opacity-50 text-left"
+            >
+              <Trash2 className="h-4 w-4" aria-hidden="true" />
+              Delete
+            </button>
+          </div>
+        )}
+      </div>
     </div>
   );
 
@@ -490,12 +937,83 @@ export default function ResultPage() {
       headerActions={headerActions}
     >
       <div className="space-y-6">
+        {isDeleted && (
+          <div
+            role="region"
+            aria-label="Deleted receipt banner"
+            className="rounded-[16px] border border-[var(--dot-amber)]/45 bg-[var(--warning-bg)] px-5 py-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+          >
+            <div className="flex items-start gap-3 min-w-0">
+              <Trash2
+                className="h-5 w-5 shrink-0 mt-0.5 text-[var(--warning-text)]"
+                aria-hidden="true"
+              />
+              <div className="min-w-0">
+                <p className="text-[14px] font-bold text-[var(--warning-text)]">
+                  Deleted, {daysLeft === 1 ? '1 day' : `${daysLeft} days`} left
+                </p>
+                <p className="mt-0.5 text-[13px] text-[var(--warning-text)]/90">
+                  Deleted receipts are removed for good after 30 days. Restore it to resume reviewing or export its report.
+                </p>
+              </div>
+            </div>
+            <button
+              type="button"
+              disabled={restoringReceipt}
+              onClick={handleRestoreThisReceipt}
+              className="rs-btn-secondary !py-2 !px-3.5 text-[13px] shrink-0 self-start sm:self-center"
+            >
+              {restoringReceipt ? (
+                <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
+              ) : (
+                <RotateCcw className="h-4 w-4" aria-hidden="true" />
+              )}
+              Restore
+            </button>
+          </div>
+        )}
+
         {reportError && (
           <ErrorBanner
             title="Report download failed"
             message="We could not generate the audit report right now. Please try again."
             onRetry={handleDownloadReport}
           />
+        )}
+
+        {duplicateInfo.isUnresolved && (
+          <div
+            role="region"
+            aria-label="Unresolved duplicate alert"
+            className="rounded-[16px] border border-[var(--dot-amber)]/45 bg-[var(--warning-bg)] px-5 py-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+          >
+            <div className="flex items-start gap-3 min-w-0">
+              <AlertTriangle
+                className="h-5 w-5 shrink-0 mt-0.5 text-[var(--warning-text)]"
+                aria-hidden="true"
+              />
+              <div className="min-w-0">
+                <p className="text-[14px] font-bold text-[var(--warning-text)]">
+                  Possible duplicate detected — resolve before approving
+                </p>
+                <p className="mt-0.5 text-[13px] text-[var(--warning-text)]/90">
+                  {duplicateInfo.matches[0]
+                    ? `${duplicateInfo.matches[0].matchTypeLabel}${
+                        duplicateInfo.matches[0].similarityPct !== null
+                          ? ` (${duplicateInfo.matches[0].similarityPct}% match)`
+                          : ''
+                      } with ${duplicateInfo.matches[0].summary?.merchant || duplicateInfo.shortOriginalId}.`
+                    : 'Compare this receipt with the matching submission below before marking it reviewed.'}
+                </p>
+              </div>
+            </div>
+            <a
+              href="#duplicate-matches-section"
+              className="rs-btn-secondary !py-2 !px-3.5 text-[13px] shrink-0 self-start sm:self-center"
+            >
+              Review match
+            </a>
+          </div>
         )}
 
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
@@ -505,6 +1023,7 @@ export default function ResultPage() {
               receiptId={data.receipt_id}
               pages={data.ocr?.pages}
               suspiciousRegions={tampering.suspicious_regions}
+              tampering={tampering}
             />
 
             <section className="rs-card p-6 sm:p-7" aria-labelledby="items-heading">
@@ -673,30 +1192,35 @@ export default function ResultPage() {
                   </div>
                   <div className="flex items-center gap-2.5 flex-wrap">
                     <RiskScoreRing score={risk.score} level={risk.level} />
-                    <StatusPill label={riskBadge.label} tone={riskBadge.tone} showDot />
-                    {reviewBadge && (
-                      <StatusPill label={reviewBadge.label} tone={reviewBadge.tone} showIcon />
-                    )}
+                    <DecisionStatusBadges decisionInfo={decisionInfo} currentUser={user} />
                   </div>
                 </div>
 
-                {isReviewed && (
+                {decisionActionError && (
+                  <p
+                    role="alert"
+                    className="mt-4 rounded-[10px] bg-[var(--danger-bg)] px-3.5 py-2.5 text-[13px] font-medium text-[var(--danger-text)]"
+                  >
+                    {decisionActionError}
+                  </p>
+                )}
+
+                {(decisionLifecycleText || decisionInfo.decisionNote) && (
                   <div className="mt-4 rounded-[12px] border border-line bg-soft/60 px-3.5 py-2.5 text-[13px] text-ink">
-                    <span className="font-semibold">
-                      Reviewed by {reviewerName || 'reviewer'}
-                      {data.reviewed_at ? ` on ${formatReceiptDate(data.reviewed_at)}` : ''}
-                    </span>
-                    {data.review_note && (
-                      <p className="mt-0.5 text-muted">{data.review_note}</p>
+                    {decisionLifecycleText && (
+                      <span className="font-semibold">{decisionLifecycleText}</span>
+                    )}
+                    {decisionInfo.decisionNote && (
+                      <p className="mt-0.5 text-muted">{decisionInfo.decisionNote}</p>
                     )}
                   </div>
                 )}
 
-                {/* Why flagged breakdown */}
+                {/* Why this decision breakdown (reasons + points from server) */}
                 <div className="mt-4 space-y-3">
                   <div className="flex items-center justify-between gap-2 flex-wrap">
                     <p className="text-[12px] font-semibold uppercase tracking-wide text-muted">
-                      Why flagged
+                      {signalsSectionHeading}
                     </p>
                     {checklistAllPassed ? (
                       <span className="inline-flex items-center gap-1 rounded-full bg-[var(--success-bg)] text-[var(--success-text)] px-2.5 py-0.5 text-[11px] font-semibold">
@@ -710,24 +1234,32 @@ export default function ResultPage() {
                     )}
                   </div>
 
-                  {flagSignals.length > 0 && (
+                  {visibleReasonItems.length > 0 && (
                     <div className="space-y-1.5">
-                      <p className="text-[12px] font-medium text-muted">Flag signals</p>
+                      <p className="text-[12px] font-medium text-muted">Decision factors</p>
                       <ul className="space-y-2 text-[14px] leading-[21px] text-ink">
-                        {flagSignals.map((sig, idx) => (
-                          <li key={idx} className="space-y-1">
+                        {visibleReasonItems.map((sig, idx) => (
+                          <li key={sig.key || idx} className="space-y-1">
                             <div className="flex items-start gap-2">
                               <span
-                                className="mt-2 h-1.5 w-1.5 rounded-full bg-[var(--dot-amber)] shrink-0"
+                                className={`mt-2 h-1.5 w-1.5 rounded-full shrink-0 ${
+                                  decisionInfo.finalDecision === 'passed'
+                                    ? 'bg-[var(--dot-green)]'
+                                    : decisionInfo.finalDecision === 'rejected'
+                                    ? 'bg-[var(--dot-red)]'
+                                    : 'bg-[var(--dot-amber)]'
+                                }`}
                                 aria-hidden="true"
                               />
                               <span className="flex-1 min-w-0">
                                 {sig.text}
-                                {sig.points !== null && (
-                                  <span className="ml-2 inline-flex rounded-full bg-soft px-2 py-0.5 text-[11px] font-semibold text-muted">
-                                    +{sig.points}
-                                  </span>
-                                )}
+                                {sig.points !== null &&
+                                  sig.points !== undefined &&
+                                  sig.points > 0 && (
+                                    <span className="ml-2 inline-flex rounded-full bg-soft px-2 py-0.5 text-[11px] font-semibold text-muted">
+                                      +{sig.points}
+                                    </span>
+                                  )}
                               </span>
                               <button
                                 type="button"
@@ -769,20 +1301,16 @@ export default function ResultPage() {
                   )}
                 </div>
 
-                {data.recommendation && (
+                {recommendationText && (
                   <p className="mt-3 text-[14px] leading-[20px] text-muted">
-                    {data.recommendation}
+                    {recommendationText}
                   </p>
                 )}
               </section>
               <p className="mt-2 px-1 text-[13px] text-muted">
-                Automated review. A person should confirm flagged receipts before any payout.
-                {isReviewed && (
-                  <span className="font-medium text-ink">
-                    {' '}
-                    · Reviewed by {reviewerName || 'reviewer'}
-                    {data.reviewed_at ? ` on ${formatReceiptDate(data.reviewed_at)}` : ''}.
-                  </span>
+                Server decision rules{decisionInfo.rulesVersion ? ` (${decisionInfo.rulesVersion})` : ''}.
+                {decisionLifecycleText && (
+                  <span className="font-medium text-ink"> · {decisionLifecycleText}.</span>
                 )}
               </p>
             </div>
@@ -817,15 +1345,77 @@ export default function ResultPage() {
               </div>
             </section>
 
+            {/* Duplicate matches review section */}
+            <section
+              id="duplicate-matches-section"
+              className="rs-card p-6 sm:p-7"
+              aria-labelledby="duplicate-matches-heading"
+            >
+              <div className="flex items-center justify-between gap-3 flex-wrap">
+                <h2 id="duplicate-matches-heading" className="text-[16px] font-bold text-ink">
+                  Duplicate matches
+                </h2>
+                {duplicateInfo.isConfirmedDuplicate ? (
+                  <StatusPill
+                    label={`Duplicate of ${duplicateInfo.shortOriginalId}`}
+                    tone="red"
+                    showIcon
+                  />
+                ) : duplicateInfo.isNotDuplicate ? (
+                  <StatusPill label="Not a duplicate" tone="green" showIcon />
+                ) : duplicateInfo.isUnresolved ? (
+                  <StatusPill label="Needs resolution" tone="amber" showIcon />
+                ) : (
+                  <StatusPill label="No matches" tone="green" showDot />
+                )}
+              </div>
+
+              {duplicateInfo.matches.length > 0 ||
+              duplicateInfo.isConfirmedDuplicate ||
+              duplicateInfo.isNotDuplicate ? (
+                <div className="mt-4">
+                    <DuplicateCompareCard
+                    currentSummary={currentSummary}
+                    duplicateInfo={duplicateInfo}
+                    actionLoading={dupActionLoading}
+                    actionError={dupActionError}
+                    hideUndo={
+                      duplicateInfo.isConfirmedDuplicate && decisionInfo.decisionSource === 'system'
+                    }
+                    onOpenConfirmDuplicate={(match) => {
+                      setDupModalError('');
+                      setDupModalState({ open: true, mode: 'confirm_duplicate', match });
+                    }}
+                    onOpenNotDuplicate={(match) => {
+                      setDupModalError('');
+                      setDupModalState({ open: true, mode: 'not_duplicate', match });
+                    }}
+                    onUndoDuplicate={handleUndoDuplicate}
+                    onRestoreDeletedMatch={handleRestoreDeletedMatch}
+                    restoringMatchId={restoringMatchId}
+                  />
+                </div>
+              ) : (
+                <p className="mt-3 text-[14px] text-muted">
+                  No matching duplicate submissions were detected for this receipt.
+                </p>
+              )}
+            </section>
+
             {/* Duplicate checks breakdown */}
             <section className="rs-card p-6 sm:p-7" aria-labelledby="duplicates-heading">
               <h2 id="duplicates-heading" className="text-[16px] font-bold text-ink">
                 Duplicate checks
               </h2>
               <div className="mt-3 divide-y divide-line">
-                <DuplicateRow label="Exact file" entry={duplicate.exact_file} />
-                <DuplicateRow label="Visually similar" entry={duplicate.visual_similarity} />
-                <DuplicateRow label="Same transaction" entry={duplicate.transaction} />
+                {dupView.breakdownRows.map((row) => (
+                  <DuplicateRow
+                    key={row.key}
+                    row={row}
+                    onRestoreDeletedMatch={handleRestoreDeletedMatch}
+                    restoringMatchId={restoringMatchId}
+                  />
+                ))}
               </div>
             </section>
 
@@ -886,9 +1476,15 @@ export default function ResultPage() {
                   </dd>
                 </div>
                 <div className="py-3 flex items-center justify-between gap-4">
-                  <dt className="text-[14px] text-muted">Date</dt>
+                  <dt className="text-[14px] text-muted">Receipt date</dt>
                   <dd className="text-right">
-                    <DetailValue field={receipt.date} formatter={formatReceiptDate} />
+                    <ReceiptDateCell item={data} />
+                  </dd>
+                </div>
+                <div className="py-3 flex items-center justify-between gap-4">
+                  <dt className="text-[14px] text-muted">Checked on</dt>
+                  <dd className="text-right">
+                    <CheckedOnCell item={data} className="text-ink font-medium" />
                   </dd>
                 </div>
                 <div className="py-3 flex items-center justify-between gap-4">
@@ -971,16 +1567,94 @@ export default function ResultPage() {
                 </div>
               </dl>
             </section>
+
+            {/* Receipt History (read-only audit log) */}
+            <section className="rs-card p-6 sm:p-7" aria-labelledby="history-heading">
+              <div className="flex items-center justify-between gap-2">
+                <h2 id="history-heading" className="text-[16px] font-bold text-ink">
+                  History
+                </h2>
+                <Link
+                  to="/reports?tab=activity"
+                  className="text-[12px] font-semibold text-primary dark:text-active-nav-text hover:underline"
+                >
+                  View activity log
+                </Link>
+              </div>
+              {auditHistory.length === 0 ? (
+                <p className="mt-3 text-[13px] text-muted">No recorded events yet.</p>
+              ) : (
+                <ul className="mt-3 divide-y divide-line">
+                  {auditHistory.map((ev) => {
+                    const actionLabel =
+                      AUDIT_ACTION_LABELS[ev.action] || String(ev.action || '').replace(/_/g, ' ');
+                    const isSystem = String(ev.actor || '').toLowerCase() === 'system';
+                    return (
+                      <li key={ev.id} className="py-2.5 flex items-start justify-between gap-3">
+                        <div className="min-w-0">
+                          <p className="text-[13px] font-semibold text-ink">{actionLabel}</p>
+                          <p className="text-[12px] text-muted flex items-center gap-1.5 flex-wrap">
+                            <Clock className="h-3 w-3 shrink-0" aria-hidden="true" />
+                            <span>{formatUploadTimestamp(ev.created_at)}</span>
+                            <span aria-hidden="true">·</span>
+                            <span>{isSystem ? 'System' : 'You'}</span>
+                          </p>
+                        </div>
+                        {ev.decision && (
+                          <span className="shrink-0 rounded-full bg-soft px-2.5 py-0.5 text-[11px] font-semibold text-muted">
+                            {ev.decision}
+                            {ev.risk_score !== null && ev.risk_score !== undefined
+                              ? ` · ${ev.risk_score}`
+                              : ''}
+                          </span>
+                        )}
+                      </li>
+                    );
+                  })}
+                </ul>
+              )}
+            </section>
           </div>
         </div>
       </div>
 
-      <ReviewModal
-        open={reviewModalOpen}
+      <DecisionModal
+        open={decisionModal.open}
+        mode={decisionModal.mode}
         merchantLabel={titleText}
-        submitting={submittingReview}
-        onClose={() => setReviewModalOpen(false)}
-        onSubmit={handleReviewDecision}
+        systemDecision={decisionInfo.systemDecision}
+        noteRequired={decisionModal.noteRequired}
+        submitting={Boolean(decisionSubmitting)}
+        errorMessage={decisionModalError}
+        onClose={() => {
+          setDecisionModalError('');
+          setDecisionModal({ open: false, mode: 'approved', noteRequired: false });
+        }}
+        onSubmit={handleSubmitDecision}
+      />
+
+      <DuplicateDecisionModal
+        open={dupModalState.open}
+        mode={dupModalState.mode}
+        receiptSummary={currentSummary}
+        originalMatch={dupModalState.match}
+        submitting={Boolean(dupActionLoading)}
+        errorMessage={dupModalError}
+        onClose={() => {
+          setDupModalError('');
+          setDupModalState({ open: false, mode: 'confirm_duplicate', match: null });
+        }}
+        onSubmit={handleDuplicateDecisionSubmit}
+      />
+
+      <ConfirmDeleteDialog
+        open={deleteConfirmOpen}
+        receiptLabel={titleText !== 'Receipt details' ? titleText : data?.receipt_id || ''}
+        submitting={deleting}
+        onCancel={() => {
+          if (!deleting) setDeleteConfirmOpen(false);
+        }}
+        onConfirm={handleConfirmDelete}
       />
     </AppShell>
   );

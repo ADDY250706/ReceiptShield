@@ -1,80 +1,73 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
-import { Link, useNavigate } from 'react-router-dom';
+import { Link } from 'react-router-dom';
 import {
   AlertTriangle,
+  ArrowRight,
+  Calendar,
   CheckCircle2,
-  ChevronLeft,
-  ChevronRight,
-  FileCheck2,
-  Receipt,
-  Search,
+  Clock,
+  Coins,
+  CopyCheck,
+  Eye,
+  FileSearch,
+  Flag,
   ShieldAlert,
+  ShieldCheck,
+  Wallet,
 } from 'lucide-react';
 import AppShell from '../components/AppShell';
-import StatusPill from '../components/StatusPill';
+import DecisionStatusBadges from '../components/DecisionStatusBadges';
+import { ReceiptDates } from '../components/ReceiptDates';
 import ErrorBanner from '../components/ErrorBanner';
 import DashboardCharts from '../components/DashboardCharts';
-import { getDashboardStats, getReceipts } from '../services/api';
 import {
-  formatMoney,
-  formatReceiptDate,
-  getFieldInfo,
-  groupTotalsByCurrency,
-} from '../utils/formatters';
+  getPeriodStats,
+  getReceipts,
+  getStatsFlagReasons,
+  getStatsTimeseries,
+} from '../services/api';
+import { formatMoney, getFieldInfo } from '../utils/formatters';
+import { DOT_COLORS, extractReceiptDecision } from '../utils/statusMappings';
+import { formatShortReceiptId, normalizeDuplicateInfo } from '../utils/duplicateHelpers';
 import {
-  DOT_COLORS,
-  getRiskLevelBadge,
-  getStatusLabel,
-} from '../utils/statusMappings';
+  computePeriodDelta,
+  computePeriodRange,
+  extractRowFlags,
+  formatDurationSeconds,
+} from '../utils/receiptFilters';
+import { useAuth } from '../context/AuthContext';
 
-const PAGE_SIZE = 10;
-
-function getEffectiveRiskLevel(item) {
-  if (item?.review_status === 'approved') return 'LOW_RISK';
-  if (item?.review_status === 'rejected') return 'HIGH_RISK';
-  return item?.risk?.level || 'REVIEW_REQUIRED';
-}
-
-function computeStatusCounts(receiptList) {
-  let low = 0;
-  let review = 0;
-  let high = 0;
-  receiptList.forEach((item) => {
-    const level = getEffectiveRiskLevel(item);
-    if (level === 'LOW_RISK') low += 1;
-    else if (level === 'HIGH_RISK') high += 1;
-    else review += 1;
-  });
-  return {
-    checked: low + review + high,
-    low_risk: low,
-    needs_review: review,
-    high_risk: high,
-  };
-}
+const PERIOD_PRESETS = [
+  { id: '7d', label: '7d' },
+  { id: '30d', label: '30d' },
+  { id: '90d', label: '90d' },
+  { id: 'custom', label: 'Custom' },
+];
 
 function deriveRecentActivity(receipts) {
   return receipts.slice(0, 5).map((item) => {
-    const level = getEffectiveRiskLevel(item);
+    const dupInfo = normalizeDuplicateInfo(item);
+    const decInfo = extractReceiptDecision(item);
     const merchant = item.merchant ?? getFieldInfo(item.receipt?.merchant).value ?? 'Receipt';
-    const rawDate = item.date ?? getFieldInfo(item.receipt?.date).value;
     const total = item.total ?? getFieldInfo(item.receipt?.total).value ?? null;
     const currency = item.currency ?? getFieldInfo(item.receipt?.currency).value ?? null;
     const printedSymbol = item.currency_symbol ?? item.receipt?.currency_symbol ?? null;
     const formattedTotal = formatMoney(total, currency, { printedSymbol });
-    const dateText = formatReceiptDate(rawDate) || 'Recently checked';
 
-    let label = getStatusLabel('LOW_RISK');
-    let dot = DOT_COLORS.green;
+    let label = 'Needs review';
+    let dot = DOT_COLORS.amber;
 
-    if (level === 'HIGH_RISK') {
-      label = 'Duplicate or high risk';
+    if (decInfo.finalDecision === 'rejected' && decInfo.duplicateOf) {
+      label = `Rejected · duplicate of ${formatShortReceiptId(decInfo.duplicateOf)}`;
       dot = DOT_COLORS.red;
-    } else if (
-      level === 'REVIEW_REQUIRED' ||
-      (!item.review_status && (item.currency_needs_review || item.receipt?.currency_needs_review))
-    ) {
-      label = 'Flagged for review';
+    } else if (decInfo.finalDecision === 'rejected') {
+      label = decInfo.decisionSource === 'system' ? 'Rejected automatically' : 'Rejected';
+      dot = DOT_COLORS.red;
+    } else if (decInfo.finalDecision === 'passed') {
+      label = decInfo.spotCheck ? 'Passed · Spot check' : 'Passed';
+      dot = DOT_COLORS.green;
+    } else if (dupInfo.isUnresolved) {
+      label = 'Possible duplicate';
       dot = DOT_COLORS.amber;
     }
 
@@ -82,480 +75,740 @@ function deriveRecentActivity(receipts) {
       id: item.receipt_id,
       label,
       merchant,
-      dateText: formattedTotal ? `${formattedTotal} · ${dateText}` : dateText,
+      formattedTotal,
+      raw: item,
       dot,
     };
   });
 }
 
-export default function DashboardPage({ view = 'receipts' }) {
-  const navigate = useNavigate();
-  const isOverview = view === 'dashboard';
-  const [stats, setStats] = useState({
-    checked: 0,
-    low_risk: 0,
-    needs_review: 0,
-    high_risk: 0,
-  });
-  const [receipts, setReceipts] = useState([]);
+function isEndpointUnavailable(err) {
+  return err?.status === 404 || err?.status === 405;
+}
+
+export default function DashboardPage() {
+  const { user } = useAuth();
+  const [preset, setPreset] = useState('30d');
+  const [customFrom, setCustomFrom] = useState(() => computePeriodRange('30d').from);
+  const [customTo, setCustomTo] = useState(() => computePeriodRange('30d').to);
+
+  const periodRange = useMemo(
+    () => computePeriodRange(preset, customFrom, customTo),
+    [preset, customFrom, customTo]
+  );
+
+  const [stats, setStats] = useState(null);
+  const [statsUnavailable, setStatsUnavailable] = useState(false);
+  const [timeseries, setTimeseries] = useState(null);
+  const [timeseriesUnavailable, setTimeseriesUnavailable] = useState(false);
+  const [flagReasons, setFlagReasons] = useState(null);
+  const [flagReasonsUnavailable, setFlagReasonsUnavailable] = useState(false);
+
+  const [recentReceipts, setRecentReceipts] = useState([]);
+  const [needsReviewQueue, setNeedsReviewQueue] = useState([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState(null);
-
-  const [searchQuery, setSearchQuery] = useState('');
-  const [riskFilter, setRiskFilter] = useState('ALL');
-  const [sortBy, setSortBy] = useState('date_desc');
-  const [currentPage, setCurrentPage] = useState(1);
 
   const loadDashboard = useCallback(async () => {
     setLoading(true);
     setError(null);
-    try {
-      const receiptsRes = await getReceipts();
-      setReceipts(receiptsRes);
-      try {
-        const statsRes = await getDashboardStats();
-        setStats(statsRes);
-      } catch (statsErr) {
-        console.error('Failed to load dashboard stats, counting receipt statuses:', statsErr);
-        setStats(computeStatusCounts(receiptsRes));
+    setStatsUnavailable(false);
+    setTimeseriesUnavailable(false);
+    setFlagReasonsUnavailable(false);
+
+    const { from, to, bucket } = periodRange;
+
+    const [statsRes, tsRes, flagsRes, recentRes, reviewRes] = await Promise.allSettled([
+      getPeriodStats({ from, to, compare: true }),
+      getStatsTimeseries({ from, to, bucket, groupBy: 'decision' }),
+      getStatsFlagReasons({ from, to }),
+      getReceipts({ checkedFrom: from, checkedTo: to, sort: 'checked_at' }),
+      getReceipts({
+        status: 'needs_review',
+        checkedFrom: from,
+        checkedTo: to,
+        sort: 'checked_at',
+      }),
+    ]);
+
+    let firstFailure = null;
+    const recordFailure = (res) => {
+      if (res.status === 'rejected' && !isEndpointUnavailable(res.reason) && !firstFailure) {
+        firstFailure = res.reason;
       }
-    } catch (err) {
-      console.error('Failed to load dashboard receipts:', err);
-      setError({
-        title: 'Unable to load receipts',
-        message: 'We could not reach the verification service right now. Please try again.',
-      });
-    } finally {
-      setLoading(false);
+    };
+    recordFailure(statsRes);
+    recordFailure(tsRes);
+    recordFailure(flagsRes);
+    recordFailure(recentRes);
+    recordFailure(reviewRes);
+
+    if (statsRes.status === 'fulfilled') {
+      setStats(statsRes.value);
+    } else if (isEndpointUnavailable(statsRes.reason)) {
+      setStats(null);
+      setStatsUnavailable(true);
+    } else {
+      setStats(null);
     }
-  }, []);
+
+    if (tsRes.status === 'fulfilled') {
+      setTimeseries(tsRes.value);
+    } else if (isEndpointUnavailable(tsRes.reason)) {
+      setTimeseries(null);
+      setTimeseriesUnavailable(true);
+    } else {
+      setTimeseries(null);
+    }
+
+    if (flagsRes.status === 'fulfilled') {
+      setFlagReasons(Array.isArray(flagsRes.value) ? flagsRes.value : []);
+    } else if (isEndpointUnavailable(flagsRes.reason)) {
+      setFlagReasons(null);
+      setFlagReasonsUnavailable(true);
+    } else {
+      setFlagReasons([]);
+    }
+
+    if (recentRes.status === 'fulfilled') {
+      const list = Array.isArray(recentRes.value) ? recentRes.value : [];
+      setRecentReceipts(list.slice(0, 5));
+    } else {
+      setRecentReceipts([]);
+    }
+
+    if (reviewRes.status === 'fulfilled') {
+      const qList = Array.isArray(reviewRes.value) ? reviewRes.value : [];
+      setNeedsReviewQueue(qList.slice(0, 5));
+    } else {
+      setNeedsReviewQueue([]);
+    }
+
+    if (firstFailure) {
+      const refSuffix = firstFailure?.requestId ? ` (Ref: ${firstFailure.requestId})` : '';
+      setError({
+        title: 'Unable to load dashboard',
+        message: `${firstFailure?.message || 'We could not reach the verification service right now. Please try again.'}${refSuffix}`,
+      });
+    }
+
+    setLoading(false);
+  }, [periodRange]);
 
   useEffect(() => {
     loadDashboard();
   }, [loadDashboard]);
 
-  const normalizedRows = useMemo(() => {
-    return receipts.map((row) => {
-      const merchant = row.merchant ?? getFieldInfo(row.receipt?.merchant).value ?? '';
-      const invoice =
-        row.invoice_number ?? getFieldInfo(row.receipt?.invoice_number).value ?? '';
-      const date = row.date ?? getFieldInfo(row.receipt?.date).value ?? '';
-      const total = row.total ?? getFieldInfo(row.receipt?.total).value ?? null;
-      const currency = row.currency ?? getFieldInfo(row.receipt?.currency).value ?? null;
-      const currencySymbol = row.currency_symbol ?? row.receipt?.currency_symbol ?? null;
-      const currencyNeedsReview = Boolean(
-        row.currency_needs_review ?? row.receipt?.currency_needs_review ?? !currency
-      );
-      return {
-        receipt_id: row.receipt_id,
-        merchant,
-        invoice_number: invoice,
-        date,
-        total,
-        currency,
-        currencySymbol,
-        currencyNeedsReview,
-        review_status: row.review_status || null,
-        reviewed_by: row.reviewed_by || null,
-        reviewed_at: row.reviewed_at || null,
-        effectiveLevel: getEffectiveRiskLevel(row),
-        risk: row.risk,
-      };
-    });
-  }, [receipts]);
+  const activityItems = useMemo(() => deriveRecentActivity(recentReceipts), [recentReceipts]);
 
-  const currencySummary = useMemo(
-    () => groupTotalsByCurrency(normalizedRows),
-    [normalizedRows]
-  );
+  const prev = stats?.previous_period || null;
+  const attention = stats?.attention || null;
 
-  const filteredAndSorted = useMemo(() => {
-    const query = searchQuery.trim().toLowerCase();
-    const filtered = normalizedRows.filter((row) => {
-      const matchesRisk = riskFilter === 'ALL' || row.effectiveLevel === riskFilter;
-      if (!matchesRisk) return false;
-      if (!query) return true;
-      return (
-        String(row.merchant).toLowerCase().includes(query) ||
-        String(row.invoice_number).toLowerCase().includes(query) ||
-        String(row.receipt_id).toLowerCase().includes(query)
-      );
-    });
-
-    return [...filtered].sort((a, b) => {
-      if (sortBy === 'date_asc') {
-        return String(a.date || '').localeCompare(String(b.date || ''));
-      }
-      if (sortBy === 'total_desc') {
-        return Number(b.total ?? -1) - Number(a.total ?? -1);
-      }
-      if (sortBy === 'total_asc') {
-        return (
-          Number(a.total ?? Number.MAX_SAFE_INTEGER) -
-          Number(b.total ?? Number.MAX_SAFE_INTEGER)
-        );
-      }
-      return String(b.date || '').localeCompare(String(a.date || ''));
-    });
-  }, [normalizedRows, searchQuery, riskFilter, sortBy]);
-
-  const totalPages = Math.max(1, Math.ceil(filteredAndSorted.length / PAGE_SIZE));
-  const safePage = Math.min(currentPage, totalPages);
-  const pageRows = filteredAndSorted.slice(
-    (safePage - 1) * PAGE_SIZE,
-    safePage * PAGE_SIZE
-  );
-
-  useEffect(() => {
-    setCurrentPage(1);
-  }, [searchQuery, riskFilter, sortBy]);
-
-  const passedCount = Number(stats.low_risk ?? 0);
-  const needsReviewCount = Number(stats.needs_review ?? 0);
-  const highRiskCount = Number(stats.high_risk ?? 0);
-  const checkedCount = passedCount + needsReviewCount + highRiskCount;
-
-  const statCards = [
+  const attentionCards = [
     {
-      label: getStatusLabel('checked'),
-      value: checkedCount,
-      icon: FileCheck2,
-      tileClass: 'bg-active-nav-bg text-active-nav-text',
-    },
-    {
-      label: getStatusLabel('LOW_RISK'),
-      value: passedCount,
-      icon: CheckCircle2,
-      tileClass: 'bg-[var(--success-bg)] text-[var(--success-text)]',
-    },
-    {
-      label: getStatusLabel('REVIEW_REQUIRED'),
-      value: needsReviewCount,
+      key: 'needs_review',
+      label: 'Needs review',
+      count: attention?.needs_review,
+      to: '/receipts?status=needs_review',
       icon: AlertTriangle,
-      tileClass: 'bg-[var(--warning-bg)] text-[var(--warning-text)]',
+      toneClass: 'bg-[var(--warning-bg)] text-[var(--warning-text)]',
     },
     {
-      label: getStatusLabel('HIGH_RISK'),
-      value: highRiskCount,
-      icon: ShieldAlert,
-      tileClass: 'bg-[var(--danger-bg)] text-[var(--danger-text)]',
+      key: 'unresolved_duplicates',
+      label: 'Unresolved duplicates',
+      count: attention?.unresolved_duplicates,
+      to: '/receipts?status=duplicates&flag_reason=unresolved_duplicate',
+      icon: CopyCheck,
+      toneClass: 'bg-[var(--warning-bg)] text-[var(--warning-text)]',
+    },
+    {
+      key: 'unconfirmed_currency',
+      label: 'Unconfirmed currency',
+      count: attention?.unconfirmed_currency,
+      to: '/receipts?flag_reason=unconfirmed_currency',
+      icon: Coins,
+      toneClass: 'bg-[var(--neutral-bg)] text-[var(--neutral-text)]',
+    },
+    {
+      key: 'spot_checks',
+      label: 'Spot-checks',
+      count: attention?.spot_checks,
+      to: '/receipts?flag_reason=spot_check',
+      icon: Eye,
+      toneClass: 'bg-soft text-primary dark:text-active-nav-text',
     },
   ];
 
-  const activityItems = useMemo(() => deriveRecentActivity(receipts), [receipts]);
+  const protectedCurrencies = useMemo(() => {
+    const map = stats?.amount_protected;
+    if (!map || typeof map !== 'object') return [];
+    return Object.values(map);
+  }, [stats]);
 
-  // Show right activity rail only when loading or when real activity items exist (never fake data)
-  const rightRail =
-    loading ? (
-      <div className="rs-card p-6 space-y-4">
-        <div className="h-4 w-32 rounded-full bg-soft animate-pulse" />
-        {[1, 2, 3].map((idx) => (
-          <div key={idx} className="h-12 rounded-[12px] bg-soft animate-pulse" />
-        ))}
+  const spendCurrencies = useMemo(() => {
+    const map = stats?.totals_by_currency;
+    if (!map || typeof map !== 'object') return [];
+    return Object.values(map);
+  }, [stats]);
+
+  const avgReviewDisplay = formatDurationSeconds(stats?.avg_time_to_review_seconds);
+  const checkedDelta = computePeriodDelta(stats?.receipts_checked, prev?.receipts_checked);
+  const autoPassDelta = computePeriodDelta(stats?.auto_pass_rate, prev?.auto_pass_rate, {
+    suffix: '%',
+    decimals: 1,
+  });
+  const rejectedDelta = computePeriodDelta(stats?.rejected, prev?.rejected);
+  const reviewTimeDelta =
+    stats?.avg_time_to_review_seconds != null && prev?.avg_time_to_review_seconds != null
+      ? computePeriodDelta(
+          Math.round(stats.avg_time_to_review_seconds / 60),
+          Math.round(prev.avg_time_to_review_seconds / 60),
+          { suffix: 'm' }
+        )
+      : null;
+
+  const periodControls = (
+    <div className="flex flex-wrap items-center gap-2">
+      <div
+        role="group"
+        aria-label="Dashboard time period"
+        className="inline-flex rounded-[12px] bg-soft p-1 gap-1"
+      >
+        {PERIOD_PRESETS.map((opt) => {
+          const active = preset === opt.id;
+          return (
+            <button
+              key={opt.id}
+              type="button"
+              aria-pressed={active}
+              onClick={() => setPreset(opt.id)}
+              className={`rounded-[10px] px-3 py-1.5 text-[13px] font-semibold transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary ${
+                active ? 'bg-card text-ink shadow-sm' : 'text-muted hover:text-ink'
+              }`}
+            >
+              {opt.label}
+            </button>
+          );
+        })}
       </div>
-    ) : activityItems.length > 0 ? (
-      <div className="rs-card p-6">
-        <h2 className="text-[15px] font-bold text-ink">Recent activity</h2>
-        <ul className="mt-4 space-y-4">
-          {activityItems.map((entry) => (
-            <li key={entry.id}>
-              <Link
-                to={`/receipts/${entry.id}`}
-                className="flex items-start gap-3 rounded-[12px] -mx-2 px-2 py-1.5 hover:bg-soft transition-colors duration-150"
-              >
-                <span
-                  className={`mt-1.5 h-2 w-2 rounded-full shrink-0 ${entry.dot}`}
-                  aria-hidden="true"
-                />
-                <div className="min-w-0 flex-1">
-                  <p className="text-[13px] font-semibold text-ink">{entry.label}</p>
-                  <p className="text-[12px] text-muted truncate">
-                    {entry.merchant} · {entry.dateText}
-                  </p>
-                </div>
-              </Link>
-            </li>
-          ))}
-        </ul>
-      </div>
-    ) : null;
+
+      {preset === 'custom' && (
+        <div className="flex items-center gap-2 flex-wrap">
+          <label htmlFor="dash-from" className="sr-only">
+            Start date
+          </label>
+          <input
+            id="dash-from"
+            type="date"
+            value={customFrom}
+            max={customTo || undefined}
+            onChange={(e) => setCustomFrom(e.target.value)}
+            className="rs-input !w-auto !py-1.5 !px-3 text-[13px]"
+          />
+          <span className="text-[12px] text-muted">to</span>
+          <label htmlFor="dash-to" className="sr-only">
+            End date
+          </label>
+          <input
+            id="dash-to"
+            type="date"
+            value={customTo}
+            min={customFrom || undefined}
+            onChange={(e) => setCustomTo(e.target.value)}
+            className="rs-input !w-auto !py-1.5 !px-3 text-[13px]"
+          />
+        </div>
+      )}
+    </div>
+  );
 
   return (
     <AppShell
-      title={isOverview ? 'Dashboard' : 'Receipts'}
-      subtitle={
-        isOverview
-          ? 'Verification overview and recent receipt checks.'
-          : 'Review extracted receipts and verification statuses.'
-      }
-      rightRail={rightRail}
+      title="Dashboard"
+      subtitle={`Verification overview · ${periodRange.label}`}
+      headerActions={periodControls}
     >
       <div className="space-y-6">
-        {/* 4 Summary count cards (skeletons while loading, never "—") */}
-        <div className="grid grid-cols-2 xl:grid-cols-4 gap-4 sm:gap-5">
-          {statCards.map((card) => {
-            const Icon = card.icon;
-            return (
-              <div key={card.label} className="rs-card p-5 sm:p-6">
-                <div className="flex items-center justify-between gap-3">
-                  <p className="text-[13px] font-medium text-muted">{card.label}</p>
-                  <span
-                    className={`h-9 w-9 rounded-[10px] flex items-center justify-center shrink-0 ${card.tileClass}`}
-                  >
-                    <Icon className="h-4 w-4" aria-hidden="true" />
-                  </span>
-                </div>
-                {loading ? (
-                  <div className="mt-3 h-8 w-16 rounded-full bg-soft animate-pulse" />
-                ) : (
-                  <p className="mt-3 text-[28px] sm:text-[32px] font-extrabold tracking-[-0.025em] text-ink">
-                    {error ? 0 : card.value}
-                  </p>
-                )}
-              </div>
-            );
-          })}
-        </div>
+        {error && (
+          <ErrorBanner title={error.title} message={error.message} onRetry={loadDashboard} />
+        )}
 
-        {error ? (
-          <ErrorBanner
-            title={error.title}
-            message={error.message}
-            onRetry={loadDashboard}
-          />
-        ) : loading ? (
-          <div className="space-y-5">
-            <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
-              <div className="rs-card p-6 h-[290px] animate-pulse" />
-              <div className="rs-card p-6 h-[290px] animate-pulse" />
+        {!(error && !loading && !stats) && (
+          <>
+            {/* 1. Needs your attention panel */}
+        <section className="rs-card p-5 sm:p-6" aria-labelledby="attention-heading">
+          <div className="flex items-center justify-between gap-3 flex-wrap">
+            <div className="flex items-center gap-2">
+              <AlertTriangle className="h-4 w-4 text-[var(--dot-amber)]" aria-hidden="true" />
+              <h2 id="attention-heading" className="text-[15px] font-bold text-ink">
+                Needs your attention
+              </h2>
             </div>
-            <div className="rs-card p-6 h-[260px] animate-pulse" />
+            <span className="text-[12px] text-muted inline-flex items-center gap-1.5">
+              <Calendar className="h-3.5 w-3.5" aria-hidden="true" />
+              {periodRange.from} to {periodRange.to}
+            </span>
           </div>
-        ) : receipts.length === 0 ? (
-          <div className="rs-card p-10 text-center">
-            <div className="mx-auto h-12 w-12 rounded-full bg-soft text-primary flex items-center justify-center">
-              <Receipt className="h-6 w-6" aria-hidden="true" />
-            </div>
-            <h2 className="mt-4 text-[18px] font-bold text-ink">No receipts yet</h2>
-            <p className="mt-1.5 text-[14px] text-muted">
-              Upload your first receipt to run totals, duplicate, and image integrity checks.
+
+          {statsUnavailable ? (
+            <p className="mt-4 text-[13px] text-muted">
+              Not available yet — waiting for `/api/stats` support on the server.
             </p>
-            <div className="mt-6">
-              <Link to="/upload" className="rs-btn-primary">
-                Upload your first receipt
+          ) : (
+            <div className="mt-4 grid grid-cols-2 lg:grid-cols-4 gap-3 sm:gap-4">
+              {attentionCards.map((card) => {
+                const Icon = card.icon;
+                return (
+                  <Link
+                    key={card.key}
+                    to={card.to}
+                    className="group rounded-[14px] border border-line bg-bg/60 hover:bg-soft/70 p-4 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary"
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span
+                        className={`h-8 w-8 rounded-[10px] flex items-center justify-center shrink-0 ${card.toneClass}`}
+                      >
+                        <Icon className="h-4 w-4" aria-hidden="true" />
+                      </span>
+                      <ArrowRight
+                        className="h-4 w-4 text-muted group-hover:text-ink group-hover:translate-x-0.5 transition-all"
+                        aria-hidden="true"
+                      />
+                    </div>
+                    {loading ? (
+                      <div className="mt-3 h-7 w-12 rounded-full bg-soft animate-pulse" />
+                    ) : (
+                      <p className="mt-3 text-[24px] font-extrabold text-ink tabular-nums">
+                        {card.count ?? '—'}
+                      </p>
+                    )}
+                    <p className="mt-0.5 text-[13px] font-medium text-muted">{card.label}</p>
+                  </Link>
+                );
+              })}
+            </div>
+          )}
+        </section>
+
+        {/* 2. KPI Cards */}
+        <section
+          className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-5 gap-4"
+          aria-label="Key metrics"
+        >
+          {/* Receipts checked */}
+          <div className="rs-card p-5">
+            <div className="flex items-center justify-between gap-2">
+              <p className="text-[13px] font-medium text-muted">Receipts checked</p>
+              <span className="h-8 w-8 rounded-[10px] bg-soft text-primary dark:text-active-nav-text flex items-center justify-center">
+                <FileSearch className="h-4 w-4" aria-hidden="true" />
+              </span>
+            </div>
+            {loading ? (
+              <div className="mt-3 h-8 w-16 rounded-full bg-soft animate-pulse" />
+            ) : statsUnavailable ? (
+              <p className="mt-3 text-[13px] text-muted">Not available yet</p>
+            ) : (
+              <>
+                <p className="mt-3 text-[28px] font-extrabold tracking-[-0.02em] text-ink tabular-nums">
+                  {stats?.receipts_checked ?? 0}
+                </p>
+                {checkedDelta && (
+                  <p className="mt-1 text-[12px] text-muted">{checkedDelta.formatted}</p>
+                )}
+              </>
+            )}
+          </div>
+
+          {/* Auto-pass rate */}
+          <div className="rs-card p-5">
+            <div className="flex items-center justify-between gap-2">
+              <p className="text-[13px] font-medium text-muted">Auto-pass rate</p>
+              <span className="h-8 w-8 rounded-[10px] bg-[var(--success-bg)] text-[var(--success-text)] flex items-center justify-center">
+                <CheckCircle2 className="h-4 w-4" aria-hidden="true" />
+              </span>
+            </div>
+            {loading ? (
+              <div className="mt-3 h-8 w-16 rounded-full bg-soft animate-pulse" />
+            ) : statsUnavailable ? (
+              <p className="mt-3 text-[13px] text-muted">Not available yet</p>
+            ) : stats?.auto_pass_rate === null || stats?.auto_pass_rate === undefined ? (
+              <p className="mt-3 text-[14px] font-semibold text-muted">Not available yet</p>
+            ) : (
+              <>
+                <p className="mt-3 text-[28px] font-extrabold tracking-[-0.02em] text-ink tabular-nums">
+                  {stats.auto_pass_rate}%
+                </p>
+                {autoPassDelta && (
+                  <p className="mt-1 text-[12px] text-muted">{autoPassDelta.formatted}</p>
+                )}
+              </>
+            )}
+          </div>
+
+          {/* Rejected + duplicates */}
+          <div className="rs-card p-5">
+            <div className="flex items-center justify-between gap-2">
+              <p className="text-[13px] font-medium text-muted">Rejected</p>
+              <span className="h-8 w-8 rounded-[10px] bg-[var(--danger-bg)] text-[var(--danger-text)] flex items-center justify-center">
+                <ShieldAlert className="h-4 w-4" aria-hidden="true" />
+              </span>
+            </div>
+            {loading ? (
+              <div className="mt-3 h-8 w-16 rounded-full bg-soft animate-pulse" />
+            ) : statsUnavailable ? (
+              <p className="mt-3 text-[13px] text-muted">Not available yet</p>
+            ) : (
+              <>
+                <p className="mt-3 text-[28px] font-extrabold tracking-[-0.02em] text-ink tabular-nums">
+                  {stats?.rejected ?? 0}
+                </p>
+                <p className="mt-1 text-[12px] text-muted">
+                  Includes {stats?.duplicates ?? 0} duplicate
+                  {(stats?.duplicates ?? 0) === 1 ? '' : 's'}
+                </p>
+                {rejectedDelta && (
+                  <p className="mt-0.5 text-[11px] text-muted">{rejectedDelta.formatted}</p>
+                )}
+              </>
+            )}
+          </div>
+
+          {/* Average time to review */}
+          <div className="rs-card p-5">
+            <div className="flex items-center justify-between gap-2">
+              <p className="text-[13px] font-medium text-muted">Avg. time to review</p>
+              <span className="h-8 w-8 rounded-[10px] bg-soft text-ink flex items-center justify-center">
+                <Clock className="h-4 w-4" aria-hidden="true" />
+              </span>
+            </div>
+            {loading ? (
+              <div className="mt-3 h-8 w-20 rounded-full bg-soft animate-pulse" />
+            ) : statsUnavailable || !avgReviewDisplay ? (
+              <p className="mt-3 text-[14px] font-semibold text-muted">Not available yet</p>
+            ) : (
+              <>
+                <p className="mt-3 text-[28px] font-extrabold tracking-[-0.02em] text-ink tabular-nums">
+                  {avgReviewDisplay}
+                </p>
+                <p className="mt-1 text-[12px] text-muted">
+                  Across {stats?.reviewed_count ?? 0} reviewed receipt
+                  {(stats?.reviewed_count ?? 0) === 1 ? '' : 's'}
+                </p>
+                {reviewTimeDelta && (
+                  <p className="mt-0.5 text-[11px] text-muted">{reviewTimeDelta.formatted}</p>
+                )}
+              </>
+            )}
+          </div>
+
+          {/* Amount protected per currency */}
+          <div className="rs-card p-5">
+            <div className="flex items-center justify-between gap-2">
+              <p className="text-[13px] font-medium text-muted">Amount protected</p>
+              <span className="h-8 w-8 rounded-[10px] bg-[var(--success-bg)] text-[var(--success-text)] flex items-center justify-center">
+                <ShieldCheck className="h-4 w-4" aria-hidden="true" />
+              </span>
+            </div>
+            {loading ? (
+              <div className="mt-3 h-8 w-24 rounded-full bg-soft animate-pulse" />
+            ) : statsUnavailable ? (
+              <p className="mt-3 text-[13px] text-muted">Not available yet</p>
+            ) : protectedCurrencies.length === 0 ? (
+              <p className="mt-3 text-[14px] font-semibold text-muted">No blocked payouts yet</p>
+            ) : (
+              <ul className="mt-3 space-y-1.5">
+                {protectedCurrencies.map((entry) => {
+                  const prevTotal = prev?.amount_protected?.[entry.currency]?.total;
+                  const diff =
+                    prevTotal !== undefined && prevTotal !== null
+                      ? Number((entry.total - prevTotal).toFixed(2))
+                      : null;
+                  return (
+                    <li key={entry.currency} className="flex items-baseline justify-between gap-2">
+                      <span className="text-[16px] font-extrabold text-ink tabular-nums">
+                        {formatMoney(entry.total, entry.currency)}
+                      </span>
+                      <span className="text-[11px] font-mono text-muted">
+                        {entry.currency}
+                        {diff !== null
+                          ? ` (${diff >= 0 ? '+' : ''}${diff})`
+                          : ''}
+                      </span>
+                    </li>
+                  );
+                })}
+              </ul>
+            )}
+            {!loading && stats?.unconfirmed_currency_protected_count > 0 && (
+              <p className="mt-2 text-[11px] text-[var(--warning-text)]">
+                +{stats.unconfirmed_currency_protected_count} with unconfirmed currency
+              </p>
+            )}
+          </div>
+        </section>
+
+        {/* 3. Stacked Time-Series & Compact Decision Donut */}
+        <DashboardCharts
+          stats={stats}
+          receipts={recentReceipts}
+          timeseries={timeseries}
+          timeseriesUnavailable={timeseriesUnavailable}
+          loading={loading}
+        />
+
+        {/* 4. Top Flag Reasons + Spend by Currency */}
+        <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
+          {/* Top Flag Reasons */}
+          <section
+            className="rs-card p-6 sm:p-7 lg:col-span-7"
+            aria-labelledby="flag-reasons-heading"
+          >
+            <div className="flex items-center justify-between gap-3">
+              <div className="flex items-center gap-2">
+                <Flag className="h-4 w-4 text-primary dark:text-active-nav-text" aria-hidden="true" />
+                <h2 id="flag-reasons-heading" className="text-[16px] font-bold text-ink">
+                  Top flag reasons
+                </h2>
+              </div>
+              <Link
+                to="/receipts?status=needs_review"
+                className="text-[13px] font-semibold text-primary dark:text-active-nav-text hover:underline"
+              >
+                Explore all
               </Link>
             </div>
-          </div>
-        ) : (
-          <>
-            {/* Per-currency aggregate totals (never sums mixed currencies together) */}
-            {(currencySummary.groups.length > 0 || currencySummary.hasUnknownCurrency) && (
-              <div className="rs-card px-5 py-4 flex items-center justify-between gap-3 flex-wrap">
-                <div className="text-[13px] font-medium text-muted">
-                  Totals by currency
-                </div>
-                <div className="flex items-center gap-2.5 flex-wrap">
-                  {currencySummary.groups.map((grp) => (
-                    <span
-                      key={grp.currency}
-                      className="inline-flex items-center gap-1.5 rounded-full bg-soft px-3 py-1 text-[13px] font-semibold text-ink"
-                    >
-                      <span>{grp.formatted}</span>
-                      <span className="text-[11px] font-mono text-muted">{grp.currency}</span>
-                    </span>
-                  ))}
-                  {currencySummary.hasUnknownCurrency && (
-                    <span className="inline-flex items-center rounded-full bg-[var(--warning-bg)] text-[var(--warning-text)] px-3 py-1 text-[12px] font-semibold">
-                      {currencySummary.unknownCount} with unverified currency
-                    </span>
-                  )}
-                </div>
+
+            {loading ? (
+              <div className="mt-4 space-y-3">
+                {[1, 2, 3].map((idx) => (
+                  <div key={idx} className="h-9 rounded-[10px] bg-soft animate-pulse" />
+                ))}
+              </div>
+            ) : flagReasonsUnavailable ? (
+              <p className="mt-4 text-[14px] text-muted">Not available yet</p>
+            ) : !flagReasons || flagReasons.length === 0 ? (
+              <p className="mt-4 text-[14px] text-muted">
+                No flagged issues detected in this period.
+              </p>
+            ) : (
+              <ul className="mt-4 space-y-2.5">
+                {flagReasons.slice(0, 6).map((item) => {
+                  const maxCount = Math.max(1, flagReasons[0]?.count || 1);
+                  const barWidth = Math.max(8, Math.round((item.count / maxCount) * 100));
+                  return (
+                    <li key={item.reason_key}>
+                      <Link
+                        to={`/receipts?flag_reason=${encodeURIComponent(item.reason_key)}`}
+                        className="block rounded-[12px] border border-line/70 hover:border-primary/40 hover:bg-soft/40 p-3 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary"
+                      >
+                        <div className="flex items-center justify-between gap-3 text-[13px]">
+                          <span className="font-semibold text-ink">{item.label}</span>
+                          <span className="font-bold text-ink tabular-nums">
+                            {item.count} receipt{item.count === 1 ? '' : 's'}
+                          </span>
+                        </div>
+                        <div className="mt-2 h-1.5 w-full rounded-full bg-soft overflow-hidden">
+                          <div
+                            className="h-full rounded-full bg-primary"
+                            style={{ width: `${barWidth}%` }}
+                          />
+                        </div>
+                      </Link>
+                    </li>
+                  );
+                })}
+              </ul>
+            )}
+          </section>
+
+          {/* Spend by Currency */}
+          <section
+            className="rs-card p-6 sm:p-7 lg:col-span-5"
+            aria-labelledby="spend-currency-heading"
+          >
+            <div className="flex items-center gap-2">
+              <Wallet className="h-4 w-4 text-primary dark:text-active-nav-text" aria-hidden="true" />
+              <h2 id="spend-currency-heading" className="text-[16px] font-bold text-ink">
+                Spend by currency
+              </h2>
+            </div>
+            <p className="mt-1 text-[13px] text-muted">
+              Verified non-rejected totals kept separate per currency.
+            </p>
+
+            {loading ? (
+              <div className="mt-4 grid grid-cols-2 gap-3">
+                {[1, 2].map((idx) => (
+                  <div key={idx} className="h-20 rounded-[14px] bg-soft animate-pulse" />
+                ))}
+              </div>
+            ) : statsUnavailable ? (
+              <p className="mt-4 text-[14px] text-muted">Not available yet</p>
+            ) : spendCurrencies.length === 0 ? (
+              <p className="mt-4 text-[14px] text-muted">
+                No verified currency totals in this period.
+              </p>
+            ) : (
+              <div className="mt-4 grid grid-cols-1 sm:grid-cols-2 gap-3">
+                {spendCurrencies.map((grp) => (
+                  <Link
+                    key={grp.currency}
+                    to={`/receipts?currency=${encodeURIComponent(grp.currency)}`}
+                    className="rounded-[14px] border border-line bg-bg/60 hover:bg-soft/60 p-4 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary"
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-[11px] font-mono font-bold uppercase tracking-wider text-muted">
+                        {grp.currency}
+                      </span>
+                      <span className="text-[11px] text-muted">
+                        {grp.count} receipt{grp.count === 1 ? '' : 's'}
+                      </span>
+                    </div>
+                    <p className="mt-2 text-[20px] font-extrabold text-ink tabular-nums">
+                      {formatMoney(grp.total, grp.currency)}
+                    </p>
+                  </Link>
+                ))}
               </div>
             )}
 
-            {/* Charts */}
-            <DashboardCharts stats={stats} receipts={receipts} />
+            {!loading && stats?.unconfirmed_currency_count > 0 && (
+              <Link
+                to="/receipts?flag_reason=unconfirmed_currency"
+                className="mt-3 inline-flex items-center gap-1.5 rounded-full bg-[var(--warning-bg)] text-[var(--warning-text)] px-3 py-1 text-[12px] font-semibold hover:opacity-90"
+              >
+                {stats.unconfirmed_currency_count} with unconfirmed currency · Review
+              </Link>
+            )}
+          </section>
+        </div>
 
-            {/* Search, filter, sort bar */}
-            <div className="rs-card p-4 sm:p-5 flex flex-col md:flex-row gap-3">
-              <div className="relative flex-1">
-                <Search
-                  className="h-4 w-4 text-muted absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none"
-                  aria-hidden="true"
-                />
-                <label htmlFor="receipt-search" className="sr-only">
-                  Search by merchant or invoice number
-                </label>
-                <input
-                  id="receipt-search"
-                  type="search"
-                  value={searchQuery}
-                  onChange={(e) => setSearchQuery(e.target.value)}
-                  placeholder="Search merchant or invoice number..."
-                  className="rs-input !pl-10"
-                />
-              </div>
-
-              <div className="flex flex-wrap sm:flex-nowrap gap-3">
-                <div>
-                  <label htmlFor="risk-filter" className="sr-only">
-                    Filter by status
-                  </label>
-                  <select
-                    id="risk-filter"
-                    value={riskFilter}
-                    onChange={(e) => setRiskFilter(e.target.value)}
-                    className="rs-input !w-auto min-w-[150px]"
-                  >
-                    <option value="ALL">All statuses</option>
-                    <option value="LOW_RISK">{getStatusLabel('LOW_RISK')}</option>
-                    <option value="REVIEW_REQUIRED">{getStatusLabel('REVIEW_REQUIRED')}</option>
-                    <option value="HIGH_RISK">{getStatusLabel('HIGH_RISK')}</option>
-                  </select>
-                </div>
-
-                <div>
-                  <label htmlFor="sort-order" className="sr-only">
-                    Sort receipts
-                  </label>
-                  <select
-                    id="sort-order"
-                    value={sortBy}
-                    onChange={(e) => setSortBy(e.target.value)}
-                    className="rs-input !w-auto min-w-[165px]"
-                  >
-                    <option value="date_desc">Date (newest)</option>
-                    <option value="date_asc">Date (oldest)</option>
-                    <option value="total_desc">Amount (highest)</option>
-                    <option value="total_asc">Amount (lowest)</option>
-                  </select>
-                </div>
-              </div>
+        {/* 5. Action Queue (max 5 Needs Review rows) & Recent Activity (max 5 items) */}
+        <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
+          {/* Needs review queue */}
+          <section
+            className="rs-card p-6 sm:p-7 lg:col-span-7"
+            aria-labelledby="needs-review-queue-heading"
+          >
+            <div className="flex items-center justify-between gap-3">
+              <h2 id="needs-review-queue-heading" className="text-[16px] font-bold text-ink">
+                Needs review queue
+              </h2>
+              <Link
+                to="/receipts?status=needs_review"
+                className="text-[13px] font-semibold text-primary dark:text-active-nav-text hover:underline inline-flex items-center gap-1"
+              >
+                View all
+                <ArrowRight className="h-3.5 w-3.5" aria-hidden="true" />
+              </Link>
             </div>
 
-            {/* History table */}
-            {filteredAndSorted.length === 0 ? (
-              <div className="rs-card p-8 text-center">
-                <h2 className="text-[17px] font-bold text-ink">No matching receipts</h2>
-                <p className="mt-1 text-[14px] text-muted">
-                  Try adjusting your search or status filter.
-                </p>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setSearchQuery('');
-                    setRiskFilter('ALL');
-                  }}
-                  className="mt-4 rs-btn-secondary !py-2 !px-4 text-[13px]"
-                >
-                  Clear filters
-                </button>
+            {loading ? (
+              <div className="mt-4 space-y-3">
+                {[1, 2, 3].map((idx) => (
+                  <div key={idx} className="h-14 rounded-[12px] bg-soft animate-pulse" />
+                ))}
               </div>
+            ) : needsReviewQueue.length === 0 ? (
+              <p className="mt-4 text-[14px] text-muted">
+                No receipts currently awaiting review in this period.
+              </p>
             ) : (
-              <div className="rs-card overflow-hidden">
-                <div
-                  className="overflow-x-auto"
-                  tabIndex={0}
-                  role="region"
-                  aria-label="Receipt history"
-                >
-                  <table className="w-full min-w-[520px] border-collapse text-left">
-                    <thead>
-                      <tr className="border-b border-line text-[12px] font-semibold uppercase tracking-[0.04em] text-muted">
-                        <th className="px-5 sm:px-6 py-4">Merchant</th>
-                        <th className="px-5 sm:px-6 py-4">Amount</th>
-                        <th className="px-5 sm:px-6 py-4">Date</th>
-                        <th className="px-5 sm:px-6 py-4 text-right">Status</th>
-                      </tr>
-                    </thead>
-                    <tbody className="divide-y divide-line text-[14px]">
-                      {pageRows.map((row) => {
-                        const badge = getRiskLevelBadge(row.effectiveLevel);
-                        const isReviewed =
-                          row.review_status === 'approved' || row.review_status === 'rejected';
-                        return (
-                          <tr
-                            key={row.receipt_id}
-                            onClick={() => navigate(`/receipts/${row.receipt_id}`)}
-                            className="hover:bg-soft/60 cursor-pointer transition-colors duration-150"
-                          >
-                            <td className="px-5 sm:px-6 py-4 font-semibold text-ink whitespace-nowrap">
-                              <Link
-                                to={`/receipts/${row.receipt_id}`}
-                                onClick={(e) => e.stopPropagation()}
-                                className="hover:text-primary focus-visible:outline-none focus-visible:underline"
-                              >
-                                {row.merchant || 'Not found'}
-                              </Link>
-                            </td>
-                            <td className="px-5 sm:px-6 py-4 text-ink font-medium whitespace-nowrap">
-                              <div className="inline-flex items-center gap-2">
-                                <span>
-                                  {formatMoney(row.total, row.currency, {
-                                    printedSymbol: row.currencySymbol,
-                                  }) || 'Not found'}
-                                </span>
-                                {row.total !== null && row.currencyNeedsReview && (
-                                  <span
-                                    title="Currency needs confirmation"
-                                    className="rounded-full bg-[var(--warning-bg)] text-[var(--warning-text)] px-2 py-0.5 text-[11px] font-semibold"
-                                  >
-                                    Unconfirmed
-                                  </span>
-                                )}
-                              </div>
-                            </td>
-                            <td className="px-5 sm:px-6 py-4 text-muted whitespace-nowrap">
-                              {formatReceiptDate(row.date) || 'Not found'}
-                            </td>
-                            <td className="px-5 sm:px-6 py-4 text-right whitespace-nowrap">
-                              <div className="inline-flex items-center justify-end gap-1.5">
-                                <StatusPill label={badge.label} tone={badge.tone} showIcon />
-                                {isReviewed && badge.label !== 'Reviewed' && (
-                                  <span className="inline-flex items-center rounded-full border border-line bg-soft px-2 py-0.5 text-[11px] font-semibold text-muted">
-                                    Reviewed
-                                  </span>
-                                )}
-                              </div>
-                            </td>
-                          </tr>
-                        );
-                      })}
-                    </tbody>
-                  </table>
-                </div>
-
-                {totalPages > 1 && (
-                  <div className="border-t border-line px-5 sm:px-6 py-3.5 flex items-center justify-between gap-3 text-[13px] text-muted">
-                    <span>
-                      Page {safePage} of {totalPages}
-                    </span>
-                    <div className="inline-flex items-center gap-2">
-                      <button
-                        type="button"
-                        disabled={safePage <= 1}
-                        onClick={() => setCurrentPage((p) => Math.max(1, p - 1))}
-                        aria-label="Previous page"
-                        className="rs-btn-secondary !py-1.5 !px-3 text-[13px]"
+              <ul className="mt-4 divide-y divide-line">
+                {needsReviewQueue.map((row) => {
+                  const merchant =
+                    row.merchant ?? getFieldInfo(row.receipt?.merchant).value ?? 'Not found';
+                  const total = row.total ?? getFieldInfo(row.receipt?.total).value ?? null;
+                  const currency = row.currency ?? getFieldInfo(row.receipt?.currency).value ?? null;
+                  const symbol = row.currency_symbol ?? row.receipt?.currency_symbol ?? null;
+                  const flags = extractRowFlags(row);
+                  const decInfo = extractReceiptDecision(row);
+                  return (
+                    <li key={row.receipt_id}>
+                      <Link
+                        to={`/receipts/${row.receipt_id}`}
+                        className="flex items-center justify-between gap-3 py-3 px-2 -mx-2 rounded-[12px] hover:bg-soft/60 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary"
                       >
-                        <ChevronLeft className="h-4 w-4" aria-hidden="true" />
-                        Previous
-                      </button>
-                      <button
-                        type="button"
-                        disabled={safePage >= totalPages}
-                        onClick={() => setCurrentPage((p) => Math.min(totalPages, p + 1))}
-                        aria-label="Next page"
-                        className="rs-btn-secondary !py-1.5 !px-3 text-[13px]"
-                      >
-                        Next
-                        <ChevronRight className="h-4 w-4" aria-hidden="true" />
-                      </button>
-                    </div>
-                  </div>
-                )}
-              </div>
+                        <div className="min-w-0">
+                          <p className="text-[14px] font-semibold text-ink truncate">{merchant}</p>
+                          <ReceiptDates item={row} variant="inline" className="mt-0.5 text-[12px]" />
+                        </div>
+                        <div className="flex items-center gap-3 shrink-0">
+                          <div className="text-right">
+                            <p className="text-[14px] font-semibold text-ink tabular-nums">
+                              {formatMoney(total, currency, { printedSymbol: symbol }) || 'Not found'}
+                            </p>
+                            <p className="text-[11px] text-muted">
+                              {flags.count} flag{flags.count === 1 ? '' : 's'}
+                            </p>
+                          </div>
+                          <DecisionStatusBadges
+                            decisionInfo={decInfo}
+                            currentUser={user}
+                            compact
+                          />
+                        </div>
+                      </Link>
+                    </li>
+                  );
+                })}
+              </ul>
             )}
+          </section>
+
+          {/* Recent activity (max 5 items) */}
+          <section
+            className="rs-card p-6 sm:p-7 lg:col-span-5"
+            aria-labelledby="recent-activity-heading"
+          >
+            <div className="flex items-center justify-between gap-3">
+              <h2 id="recent-activity-heading" className="text-[16px] font-bold text-ink">
+                Recent activity
+              </h2>
+              <Link
+                to="/receipts"
+                className="text-[13px] font-semibold text-primary dark:text-active-nav-text hover:underline inline-flex items-center gap-1"
+              >
+                View all
+                <ArrowRight className="h-3.5 w-3.5" aria-hidden="true" />
+              </Link>
+            </div>
+
+            {loading ? (
+              <div className="mt-4 space-y-3">
+                {[1, 2, 3].map((idx) => (
+                  <div key={idx} className="h-12 rounded-[12px] bg-soft animate-pulse" />
+                ))}
+              </div>
+            ) : activityItems.length === 0 ? (
+              <p className="mt-4 text-[14px] text-muted">No recent receipts in this period.</p>
+            ) : (
+              <ul className="mt-4 space-y-3">
+                {activityItems.map((entry) => (
+                  <li key={entry.id}>
+                    <Link
+                      to={`/receipts/${entry.id}`}
+                      className="flex items-start gap-3 rounded-[12px] -mx-2 px-2 py-2 hover:bg-soft/60 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary"
+                    >
+                      <span
+                        className={`mt-1.5 h-2 w-2 rounded-full shrink-0 ${entry.dot}`}
+                        aria-hidden="true"
+                      />
+                      <div className="min-w-0 flex-1">
+                        <p className="text-[13px] font-semibold text-ink">{entry.label}</p>
+                        <p className="text-[12px] text-muted truncate">
+                          {entry.merchant}
+                          {entry.formattedTotal ? ` · ${entry.formattedTotal}` : ''}
+                        </p>
+                        <ReceiptDates item={entry.raw} variant="stacked" className="mt-1" />
+                      </div>
+                    </Link>
+                  </li>
+                ))}
+              </ul>
+            )}
+          </section>
+        </div>
           </>
         )}
       </div>

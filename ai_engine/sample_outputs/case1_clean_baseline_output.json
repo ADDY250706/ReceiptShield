@@ -4,31 +4,53 @@
   "date": "2020-08-23",
   "time": "14:31",
   "currency": "USD",
+  "currency_symbol": null,
+  "currency_confidence": "high",
+  "currency_needs_review": false,
   "subtotal": 53.46,
+  "subtotal_minor_units": 5346,
   "discount": null,
+  "discount_minor_units": null,
   "tax_rate": "4%",
   "tax": 2.14,
+  "tax_minor_units": 214,
+  "tax_breakdown": [],
   "additional_charges": null,
+  "additional_charges_minor_units": null,
+  "round_off": null,
+  "round_off_minor_units": null,
   "total": 55.6,
+  "total_minor_units": 5560,
+  "has_unparsed_taxes": false,
+  "has_unparsed_adjustments": false,
   "payment_method": "AMEX",
   "items": [
     {
       "description": "THE GOT ADULT MEN",
       "quantity": 1.0,
       "unit_price": 49.98,
-      "total_price": 49.98
+      "total_price": 49.98,
+      "unit_price_minor_units": 4998,
+      "total_price_minor_units": 4998,
+      "currency": "USD"
     },
     {
       "description": "UNDR ARMO KIDS",
       "quantity": 1.0,
       "unit_price": 2.49,
-      "total_price": 2.49
+      "total_price": 2.49,
+      "unit_price_minor_units": 249,
+      "total_price_minor_units": 249,
+      "currency": "USD"
     },
     {
       "description": "BRTHDY PARTY DECO",
       "quantity": 1.0,
       "unit_price": 0.99,
-      "total_price": 0.99
+      "total_price": 0.99,
+      "unit_price_minor_units": 99,
+      "total_price_minor_units": 99,
+      "currency": "USD"
     }
   ],
   "confidence": {

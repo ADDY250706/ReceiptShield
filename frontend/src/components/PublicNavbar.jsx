@@ -61,7 +61,7 @@ export default function PublicNavbar() {
           <ThemeToggle />
           {user ? (
             <div className="flex items-center gap-3">
-              <Link to="/upload" className="rs-btn-pill-primary !py-[10px] !px-[20px] text-[14px]">
+              <Link to="/dashboard" className="rs-btn-pill-primary !py-[10px] !px-[20px] text-[14px]">
                 Open workspace
               </Link>
               <UserMenu />
@@ -119,7 +119,7 @@ export default function PublicNavbar() {
           {user ? (
             <>
               <Link
-                to="/upload"
+                to="/dashboard"
                 onClick={() => setMenuOpen(false)}
                 className="rs-btn-pill-primary w-full text-center"
               >
