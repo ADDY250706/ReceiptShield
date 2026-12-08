@@ -1,0 +1,66 @@
+{
+  "original": {
+    "merchant_name": "Metro Express",
+    "receipt_number": "ME-4490",
+    "date": "2026-12-03",
+    "currency": "INR",
+    "currency_symbol": "₹",
+    "currency_confidence": 0.97,
+    "raw_text": "METRO EXPRESS\nGSTIN 27AABCM1111A1Z1\nBill: ME-4490\nSubtotal ₹300.00\nGST ₹15.00\nTotal ₹315.00",
+    "subtotal": 300.0,
+    "tax": 15.0,
+    "total": 315.0,
+    "items": [
+      {"name": "Express Pass", "quantity": 1, "unit_price": 300.0, "amount": 300.0}
+    ],
+    "confidence": {
+      "merchant_name": 0.97,
+      "receipt_number": 0.96,
+      "date": 0.97,
+      "currency": 0.97,
+      "subtotal": 0.97,
+      "tax": 0.96,
+      "total": 0.98
+    },
+    "tampering_analysis": {
+      "status": "NO_VISUAL_ANOMALY_DETECTED",
+      "composite_anomaly_score": 0.04,
+      "indicators": {},
+      "suspicious_regions": [],
+      "analyzed_width": 600,
+      "analyzed_height": 800
+    }
+  },
+  "duplicate": {
+    "merchant_name": "Metro Express",
+    "receipt_number": "ME-4490",
+    "date": "2026-12-03",
+    "currency": "INR",
+    "currency_symbol": "₹",
+    "currency_confidence": 0.97,
+    "raw_text": "METRO EXPRESS\nGSTIN 27AABCM1111A1Z1\nBill: ME-4490\nSubtotal ₹300.00\nGST ₹15.00\nTotal ₹315.00",
+    "subtotal": 300.0,
+    "tax": 15.0,
+    "total": 315.0,
+    "items": [
+      {"name": "Express Pass", "quantity": 1, "unit_price": 300.0, "amount": 300.0}
+    ],
+    "confidence": {
+      "merchant_name": 0.97,
+      "receipt_number": 0.96,
+      "date": 0.97,
+      "currency": 0.97,
+      "subtotal": 0.97,
+      "tax": 0.96,
+      "total": 0.98
+    },
+    "tampering_analysis": {
+      "status": "NO_VISUAL_ANOMALY_DETECTED",
+      "composite_anomaly_score": 0.04,
+      "indicators": {},
+      "suspicious_regions": [],
+      "analyzed_width": 600,
+      "analyzed_height": 800
+    }
+  }
+}
