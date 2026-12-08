@@ -66,6 +66,7 @@ def evaluate_system_decision(
     risk_level = risk_data.get("level") or "REVIEW_REQUIRED"
 
     exact_file = dup.get("exact_file") or {}
+    exact_history = dup.get("exact_file_history") or {}
     tx_dup = dup.get("transaction") or {}
     vis_dup = dup.get("visual_similarity") or {}
 
@@ -74,9 +75,12 @@ def evaluate_system_decision(
         if exact_file.get("status") == "MATCH" and exact_file.get("matched_receipt_id")
         else None
     )
+    has_deleted_file_history = (
+        exact_history.get("status") == "MATCH" and not exact_match_id
+    )
     any_dup_match = any(
         isinstance(entry, dict) and entry.get("status") in {"MATCH", "POTENTIAL_MATCH"}
-        for entry in (exact_file, tx_dup, vis_dup)
+        for entry in (exact_file, exact_history, tx_dup, vis_dup)
     )
 
     arithmetic_status = (ver.get("arithmetic") or {}).get("status")
@@ -93,7 +97,17 @@ def evaluate_system_decision(
         "REVIEW_RECOMMENDED",
     }
 
-    if exact_match_id or risk_level == "HIGH_RISK" or risk_score >= config.RISK_HIGH_THRESHOLD:
+    # The +15 previously-uploaded-deleted soft flag must NEVER cause auto-rejection.
+    pts_prev = int(config.RISK_POINTS.get("previously_uploaded_deleted", 15))
+    auto_reject_score = (
+        max(0, risk_score - pts_prev)
+        if has_deleted_file_history
+        else risk_score
+    )
+
+    if exact_match_id or auto_reject_score >= config.RISK_HIGH_THRESHOLD or (
+        not has_deleted_file_history and risk_level == "HIGH_RISK"
+    ):
         system_decision = "rejected"
         detected_duplicate_of = exact_match_id
     elif (
@@ -135,6 +149,14 @@ def evaluate_system_decision(
             config.RISK_POINTS["exact_duplicate"],
         )
 
+    if has_deleted_file_history and "previously_uploaded_deleted" not in seen_keys:
+        _add_reason(
+            "previously_uploaded_deleted",
+            exact_history.get("message")
+            or "This exact file was uploaded before and permanently deleted.",
+            config.RISK_POINTS["previously_uploaded_deleted"],
+        )
+
     if arithmetic_status != "PASS" and "arithmetic_mismatch" not in seen_keys:
         _add_reason(
             "totals_unverified",
@@ -147,7 +169,14 @@ def evaluate_system_decision(
         _add_reason("unconfirmed_currency", "Currency needs confirmation before auto-approval.", 0)
 
     if vis_dup.get("status") in {"MATCH", "POTENTIAL_MATCH"}:
-        _add_reason("visual_duplicate", "Visually similar receipt detected and needs review.", 0)
+        if vis_dup.get("permanently_deleted"):
+            _add_reason(
+                "visual_duplicate",
+                "Visually similar receipt detected (earlier receipt was permanently deleted).",
+                0,
+            )
+        else:
+            _add_reason("visual_duplicate", "Visually similar receipt detected and needs review.", 0)
 
     if tx_dup.get("status") in {"MATCH", "POTENTIAL_MATCH"} and "transaction_duplicate" not in seen_keys:
         _add_reason(

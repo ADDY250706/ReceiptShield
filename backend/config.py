@@ -59,11 +59,14 @@ RISK_POINTS: dict[str, int] = {
     "line_items_mismatch": _env_int("RISK_PTS_LINE_ITEMS_MISMATCH", 20),
     "exact_duplicate": _env_int("RISK_PTS_EXACT_DUPLICATE", 40),
     "transaction_duplicate": _env_int("RISK_PTS_TRANSACTION_DUPLICATE", 35),
+    "previously_uploaded_deleted": _env_int("RISK_PTS_PREVIOUSLY_UPLOADED_DELETED", 15),
     "visual_anomaly": _env_int("RISK_PTS_VISUAL_ANOMALY", 20),
     "missing_required_fields": _env_int("RISK_PTS_MISSING_REQUIRED_FIELDS", 10),
     "invalid_date": _env_int("RISK_PTS_INVALID_DATE", 10),
     "partial_date": _env_int("RISK_PTS_PARTIAL_DATE", 0),
     "low_confidence": _env_int("RISK_PTS_LOW_CONFIDENCE", 5),
 }
+
+PHASH_ALGORITHM: str = "dhash64_v1"
 
 REQUIRED_DECISION_FIELDS: tuple[str, ...] = ("merchant", "date", "total", "currency")

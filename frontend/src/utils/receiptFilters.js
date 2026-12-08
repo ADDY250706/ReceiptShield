@@ -169,8 +169,10 @@ export function parseReceiptsQueryParams(searchParams) {
       : new URLSearchParams(searchParams || '');
   const rawPage = Number(sp.get('page') || DEFAULT_RECEIPTS_FILTERS.page);
   const rawPageSize = Number(sp.get('page_size') || DEFAULT_RECEIPTS_FILTERS.pageSize);
+  const rawStatus = (sp.get('status') || DEFAULT_RECEIPTS_FILTERS.status).toLowerCase();
+  const status = rawStatus === 'deleted' ? DEFAULT_RECEIPTS_FILTERS.status : rawStatus;
   return {
-    status: (sp.get('status') || DEFAULT_RECEIPTS_FILTERS.status).toLowerCase(),
+    status,
     q: sp.get('q') || '',
     receiptDateFrom: sp.get('receipt_date_from') || '',
     receiptDateTo: sp.get('receipt_date_to') || '',
@@ -233,13 +235,24 @@ export function countActiveFilters(filters) {
   return n;
 }
 
+function sanitizeSavedFilters(filters) {
+  const merged = { ...DEFAULT_RECEIPTS_FILTERS, ...(filters || {}), page: 1 };
+  if (String(merged.status || '').toLowerCase() === 'deleted') {
+    merged.status = DEFAULT_RECEIPTS_FILTERS.status;
+  }
+  return merged;
+}
+
 export function loadSavedViews(storage = typeof window !== 'undefined' ? window.localStorage : null) {
   if (!storage) return [];
   try {
     const raw = storage.getItem(SAVED_VIEWS_KEY);
     if (!raw) return [];
     const parsed = JSON.parse(raw);
-    return Array.isArray(parsed) ? parsed : [];
+    if (!Array.isArray(parsed)) return [];
+    return parsed.map((v) =>
+      v && typeof v === 'object' ? { ...v, filters: sanitizeSavedFilters(v.filters) } : v
+    );
   } catch {
     return [];
   }
@@ -258,7 +271,7 @@ export function saveNamedView(
     {
       id: `view-${Date.now()}`,
       name: cleanName,
-      filters: { ...DEFAULT_RECEIPTS_FILTERS, ...filters, page: 1 },
+      filters: sanitizeSavedFilters(filters),
       createdAt: new Date().toISOString(),
     },
   ];

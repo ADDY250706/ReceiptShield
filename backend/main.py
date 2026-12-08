@@ -6,26 +6,48 @@ from datetime import datetime, timezone
 import fcntl
 import io
 import json
+import logging
 import os
 from pathlib import Path
 import tempfile
 import time
-
-import traceback
 from typing import Any, Callable, Literal
+import uuid
+
+from dotenv import load_dotenv
+
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+load_dotenv(PROJECT_ROOT / ".env")
 
 from apscheduler.schedulers.background import BackgroundScheduler
 from apscheduler.triggers.interval import IntervalTrigger
+from fastapi import (
+    FastAPI,
+    APIRouter,
+    Depends,
+    File,
+    HTTPException,
+    Query,
+    Request,
+    Response,
+    UploadFile,
+)
 from fastapi.exceptions import RequestValidationError
+from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, RedirectResponse, StreamingResponse
+import psycopg
+from starlette.concurrency import run_in_threadpool
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from backend import config
 from backend.currency import PREFERRED_SYMBOLS, validate_currency_code
 from backend.database import (
     initialize_db,
+    check_database_health,
+    check_required_schema,
     create_receipt,
     update_receipt_result,
+    persist_completed_receipt,
     update_receipt_review,
     update_receipt_manual_decision,
     undo_receipt_manual_decision,
@@ -40,6 +62,7 @@ from backend.database import (
     permanent_delete_receipt,
     purge_expired,
     list_audit_logs,
+    export_audit_logs,
     get_receipt,
     get_receipt_by_id,
     get_dashboard_stats,
@@ -51,6 +74,7 @@ from backend.database import (
 from backend.storage import (
     StorageUnavailableError,
     build_report_storage_key,
+    check_storage_health,
     create_signed_download_url,
     delete_receipt_bytes,
     read_receipt_bytes,
@@ -66,26 +90,10 @@ from backend.models import (
     ReviewDecisionRequest,
 )
 from backend.report_generator import generate_audit_report
-
-from dotenv import load_dotenv
-from fastapi import (
-    FastAPI,
-    APIRouter,
-    Depends,
-    File,
-    HTTPException,
-    Query,
-    UploadFile,
-)
-from fastapi.middleware.cors import CORSMiddleware
-from starlette.concurrency import run_in_threadpool
-
-PROJECT_ROOT = Path(__file__).resolve().parent.parent
-load_dotenv(PROJECT_ROOT / ".env")
-
 from backend.auth import get_current_user
 from backend.upload import save_receipt
 from backend.ai_service import analyze_receipt_bytes, analyze_receipt_file
+from ai_engine import warmup_ai_engine
 from backend.normalizer import normalize_ai_result
 from backend.verification import verify_receipt
 from backend.duplicate_detector import (
@@ -94,6 +102,13 @@ from backend.duplicate_detector import (
     detect_file_duplicates,
 )
 from backend.risk_engine import calculate_risk
+
+if not logging.getLogger().handlers:
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s %(levelname)s [%(name)s] %(message)s",
+    )
+logger = logging.getLogger("receiptshield.api")
 
 
 def _serialize_receipt_response(record: dict) -> dict:
@@ -198,11 +213,53 @@ _SCHEDULER_LOCK_PATH = Path(tempfile.gettempdir()) / "receiptshield_purge_schedu
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    initialize_db()
+    is_test_isolated = os.getenv("DISABLE_BACKGROUND_PURGE", "").strip() == "1"
+
+    db_ok, db_msg = await run_in_threadpool(check_database_health)
+    if db_ok:
+        print("[startup] Database connectivity (SELECT 1): OK", flush=True)
+    else:
+        print(f"[startup] Database connectivity (SELECT 1): FAILED — {db_msg}", flush=True)
+
+    if db_ok:
+        try:
+            await run_in_threadpool(initialize_db)
+        except Exception as exc:
+            logger.exception("Database schema initialization failed during startup")
+            print(f"[startup] Schema initialization: FAILED ({type(exc).__name__}) — check backend/migrations/001_init.sql and SUPABASE_DB_URL", flush=True)
+
+    schema_ok, schema_msg = (
+        await run_in_threadpool(check_required_schema)
+        if db_ok
+        else (False, "Skipped schema check (database unreachable — check SUPABASE_DB_URL)")
+    )
+    if schema_ok:
+        print("[startup] Required tables & columns (receipts, duplicate_dismissals, audit_log): OK", flush=True)
+    else:
+        print(f"[startup] Required tables & columns: FAILED — {schema_msg}", flush=True)
+
+    if not is_test_isolated:
+        st_ok, st_msg = await run_in_threadpool(lambda: check_storage_health(run_roundtrip=True))
+        if st_ok:
+            print(f"[startup] Supabase Storage bucket '{config.SUPABASE_BUCKET}' & upload/delete roundtrip: OK", flush=True)
+        else:
+            print(f"[startup] Supabase Storage bucket '{config.SUPABASE_BUCKET}' & roundtrip: FAILED — {st_msg}", flush=True)
+
+        warmup_info = await run_in_threadpool(warmup_ai_engine)
+        print(
+            "[startup] AI engine warmup: gemini_ready=%s opencv_ready=%s warmup_ms=%s"
+            % (
+                warmup_info.get("gemini_client_ready"),
+                warmup_info.get("opencv_ready"),
+                warmup_info.get("warmup_ms"),
+            ),
+            flush=True,
+        )
+
     scheduler: BackgroundScheduler | None = None
     lock_fh = None
 
-    if os.getenv("DISABLE_BACKGROUND_PURGE", "").strip() != "1":
+    if not is_test_isolated:
         # Acquire single-instance OS file lock so --reload or multi-worker setups run one scheduler.
         try:
             lock_fh = open(_SCHEDULER_LOCK_PATH, "w", encoding="utf-8")
@@ -226,7 +283,8 @@ async def lifespan(app: FastAPI):
                 lock_fh.close()
                 lock_fh = None
         except Exception as exc:
-            print(f"Purge scheduler setup warning: {type(exc).__name__}: {exc}")
+            logger.exception("Purge scheduler setup warning")
+            print(f"Purge scheduler setup warning: {type(exc).__name__}: {exc}", flush=True)
 
     try:
         yield
@@ -263,21 +321,52 @@ app.add_middleware(
     allow_credentials=False,
     allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
     allow_headers=["Authorization", "Content-Type"],
+    expose_headers=["X-Request-ID", "Server-Timing"],
 )
 
 
+@app.middleware("http")
+async def attach_request_id(request: Request, call_next):
+    rid = request.headers.get("X-Request-ID", "").strip()[:32] or uuid.uuid4().hex[:12]
+    request.state.request_id = rid
+    response = await call_next(request)
+    response.headers["X-Request-ID"] = rid
+    return response
+
+
+def _get_req_id(request: Request) -> str:
+    return getattr(getattr(request, "state", None), "request_id", None) or uuid.uuid4().hex[:12]
+
+
 @app.exception_handler(StarletteHTTPException)
-async def http_exception_handler(request, exc: StarletteHTTPException):
+async def http_exception_handler(request: Request, exc: StarletteHTTPException):
     detail = exc.detail if isinstance(exc.detail, str) else str(exc.detail)
+    rid = _get_req_id(request)
+    if exc.status_code >= 500:
+        logger.error(
+            "HTTP %s [request_id=%s] %s %s: %s",
+            exc.status_code,
+            rid,
+            request.method,
+            request.url.path,
+            detail,
+            exc_info=exc.__cause__ or exc,
+        )
+        return JSONResponse(
+            status_code=exc.status_code,
+            content={"detail": detail, "request_id": rid},
+            headers={**(getattr(exc, "headers", None) or {}), "X-Request-ID": rid},
+        )
     return JSONResponse(
         status_code=exc.status_code,
         content={"detail": detail},
-        headers=getattr(exc, "headers", None),
+        headers={**(getattr(exc, "headers", None) or {}), "X-Request-ID": rid},
     )
 
 
 @app.exception_handler(RequestValidationError)
-async def validation_exception_handler(request, exc: RequestValidationError):
+async def validation_exception_handler(request: Request, exc: RequestValidationError):
+    rid = _get_req_id(request)
     errors = exc.errors()
     messages = []
     for err in errors:
@@ -285,22 +374,79 @@ async def validation_exception_handler(request, exc: RequestValidationError):
         loc = [str(part) for part in (err.get("loc") or []) if part != "body"]
         messages.append(f"{'.'.join(loc)}: {msg}" if loc else str(msg))
     detail = "; ".join(messages) if messages else "Invalid request payload."
-    return JSONResponse(status_code=422, content={"detail": detail})
+    return JSONResponse(
+        status_code=422,
+        content={"detail": detail},
+        headers={"X-Request-ID": rid},
+    )
+
+
+@app.exception_handler(StorageUnavailableError)
+async def storage_exception_handler(request: Request, exc: StorageUnavailableError):
+    rid = _get_req_id(request)
+    logger.exception(
+        "Storage unavailable [request_id=%s] %s %s",
+        rid,
+        request.method,
+        request.url.path,
+    )
+    return JSONResponse(
+        status_code=503,
+        content={"detail": "Receipt storage service is temporarily unavailable.", "request_id": rid},
+        headers={"X-Request-ID": rid},
+    )
+
+
+@app.exception_handler(psycopg.Error)
+async def database_exception_handler(request: Request, exc: psycopg.Error):
+    rid = _get_req_id(request)
+    logger.exception(
+        "Database error [request_id=%s] %s %s",
+        rid,
+        request.method,
+        request.url.path,
+    )
+    return JSONResponse(
+        status_code=503,
+        content={"detail": "Database service is temporarily unavailable.", "request_id": rid},
+        headers={"X-Request-ID": rid},
+    )
 
 
 @app.exception_handler(Exception)
-async def unhandled_exception_handler(request, exc: Exception):
-    print(f"Unhandled exception on {request.method} {request.url.path}: {type(exc).__name__}: {exc}")
-    traceback.print_exc()
+async def unhandled_exception_handler(request: Request, exc: Exception):
+    rid = _get_req_id(request)
+    logger.exception(
+        "Unhandled exception [request_id=%s] %s %s",
+        rid,
+        request.method,
+        request.url.path,
+    )
     return JSONResponse(
         status_code=500,
-        content={"detail": "Internal server error."},
+        content={"detail": "Internal server error.", "request_id": rid},
+        headers={"X-Request-ID": rid},
     )
 
 
 @app.get("/health")
 async def health_check():
     return {"status": "healthy"}
+
+
+@app.get("/api/health")
+async def api_health_check():
+    db_ok, _ = await run_in_threadpool(check_database_health)
+    st_ok, _ = await run_in_threadpool(lambda: check_storage_health(run_roundtrip=False))
+    overall_ok = db_ok and st_ok
+    return JSONResponse(
+        status_code=200 if overall_ok else 503,
+        content={
+            "status": "ok" if overall_ok else "failed",
+            "database": "ok" if db_ok else "failed",
+            "storage": "ok" if st_ok else "failed",
+        },
+    )
 
 
 api_router = APIRouter(
@@ -324,14 +470,47 @@ def _cleanup_uploaded_blob(upload_data: dict) -> None:
         pass
 
 
+def _format_server_timing(timings: dict[str, Any]) -> str:
+    metric_keys = [
+        ("upload", "upload_ms"),
+        ("preprocess", "preprocess_ms"),
+        ("extract", "extract_ms"),
+        ("tampering", "tampering_ms"),
+        ("duplicate", "duplicate_ms"),
+        ("verify", "verify_ms"),
+        ("persist", "persist_ms"),
+        ("total", "total_ms"),
+    ]
+    parts = []
+    for name, key in metric_keys:
+        val = timings.get(key)
+        if val is not None:
+            parts.append(f"{name};dur={float(val):.1f}")
+    return ", ".join(parts)
+
+
 async def _run_analyze_pipeline(
     upload_data: dict,
     user_id: str,
     emit_stage: Callable[[str, str, dict[str, Any] | None], None] | None = None,
+    *,
+    upload_ms: float = 0.0,
+    request_id: str | None = None,
+    timings_out: dict[str, Any] | None = None,
 ) -> dict:
     pipeline_t0 = time.perf_counter()
+    stage_timings: dict[str, Any] = {"upload_ms": round(float(upload_ms or 0.0), 1)}
 
     def _emit(stage: str, status: str, meta: dict[str, Any] | None = None) -> None:
+        if status == "done" and isinstance(meta, dict) and "duration_ms" in meta:
+            if stage == "preprocessing":
+                stage_timings["preprocess_ms"] = meta["duration_ms"]
+            elif stage == "extracting":
+                stage_timings["extract_ms"] = meta["duration_ms"]
+                if meta.get("model"):
+                    stage_timings["model_used"] = meta.get("model")
+            elif stage == "tampering":
+                stage_timings["tampering_ms"] = meta["duration_ms"]
         if emit_stage is not None:
             emit_stage(stage, status, meta)
 
@@ -341,19 +520,36 @@ async def _run_analyze_pipeline(
     ext = upload_data.get("extension") or ""
     orig_name = upload_data.get("original_filename")
 
-    # 1. Run AI analysis (uses ephemeral tempfile deleted in finally) concurrently with duplicate checks.
-    raw_ai_result, file_dups = await asyncio.gather(
-        run_in_threadpool(
-            analyze_receipt_bytes,
+    def _run_file_dups() -> tuple[dict, float]:
+        t0 = time.perf_counter()
+        res = detect_file_duplicates(upload_data, user_id)
+        return res, round((time.perf_counter() - t0) * 1000, 1)
+
+    def _run_ai() -> tuple[dict, float]:
+        t0 = time.perf_counter()
+        res = analyze_receipt_bytes(
             file_bytes,
             ext,
             orig_name,
             _emit,
             analyze_receipt_file,
-        ),
-        run_in_threadpool(detect_file_duplicates, upload_data, user_id),
+        )
+        return res, round((time.perf_counter() - t0) * 1000, 1)
+
+    # 1. Run AI analysis (uses ephemeral tempfile deleted in finally) concurrently with duplicate checks.
+    (raw_ai_result, ai_total_ms), (file_dups, file_dup_ms) = await asyncio.gather(
+        run_in_threadpool(_run_ai),
+        run_in_threadpool(_run_file_dups),
     )
     upload_data.pop("file_bytes", None)
+    raw_stage = raw_ai_result.get("_stage_timings") if isinstance(raw_ai_result, dict) else None
+    if isinstance(raw_stage, dict):
+        stage_timings.setdefault("preprocess_ms", raw_stage.get("preprocess_ms"))
+        stage_timings.setdefault("extract_ms", raw_stage.get("extract_ms"))
+        stage_timings.setdefault("tampering_ms", raw_stage.get("tampering_ms"))
+        if raw_stage.get("model_used"):
+            stage_timings["model_used"] = raw_stage["model_used"]
+    stage_timings["ai_ms"] = ai_total_ms
 
     _emit("verifying", "active", None)
     t_ver0 = time.perf_counter()
@@ -362,17 +558,30 @@ async def _run_analyze_pipeline(
     normalized = normalize_ai_result(raw_ai_result)
     receipt = normalized["receipt"]
 
-    verification, transaction_dup = await asyncio.gather(
-        run_in_threadpool(verify_receipt, receipt),
-        run_in_threadpool(check_transaction_duplicate, receipt, user_id),
+    def _run_verify() -> tuple[dict, float]:
+        t0 = time.perf_counter()
+        res = verify_receipt(receipt)
+        return res, round((time.perf_counter() - t0) * 1000, 1)
+
+    def _run_tx_dup() -> tuple[dict, float]:
+        t0 = time.perf_counter()
+        res = check_transaction_duplicate(receipt, user_id)
+        return res, round((time.perf_counter() - t0) * 1000, 1)
+
+    (verification, verify_ms), (transaction_dup, tx_dup_ms) = await asyncio.gather(
+        run_in_threadpool(_run_verify),
+        run_in_threadpool(_run_tx_dup),
     )
 
     duplicates = {
         "exact_file": file_dups["exact_file"],
+        "exact_file_history": file_dups.get("exact_file_history") or {"status": "NO_MATCH"},
         "transaction": transaction_dup,
         "visual_similarity": file_dups["visual_similarity"],
     }
     verification["duplicate"] = duplicates
+    stage_timings["duplicate_ms"] = round(file_dup_ms + tx_dup_ms, 1)
+    stage_timings["verify_ms"] = verify_ms
     _emit("verifying", "done", {"duration_ms": round((time.perf_counter() - t_ver0) * 1000, 1)})
 
     # 3. Calculate risk, automatic decision, and persist result.
@@ -419,24 +628,58 @@ async def _run_analyze_pipeline(
         **decision_info,
     }
 
-    def _persist() -> dict:
-        create_receipt(upload_data, user_id)
-        update_receipt_result(
-            upload_data["receipt_id"],
-            user_id,
-            result,
-            status="COMPLETED",
-        )
-        saved = get_receipt(upload_data["receipt_id"], user_id)
-        return _serialize_receipt_response(saved) if saved else result
+    def _persist() -> tuple[dict, float]:
+        t0 = time.perf_counter()
+        saved = persist_completed_receipt(upload_data, user_id, result)
+        return _serialize_receipt_response(saved), round((time.perf_counter() - t0) * 1000, 1)
 
-    final_payload = await run_in_threadpool(_persist)
+    final_payload, persist_ms = await run_in_threadpool(_persist)
+    pipeline_ms = round((time.perf_counter() - pipeline_t0) * 1000, 1)
+    stage_timings["persist_ms"] = persist_ms
+    stage_timings["pipeline_ms"] = pipeline_ms
+    stage_timings["total_ms"] = round(stage_timings["upload_ms"] + pipeline_ms, 1)
+    if timings_out is not None:
+        timings_out.update(stage_timings)
+
+    logger.info(
+        "[timing] upload_analyze request_id=%s receipt_id=%s upload_ms=%s preprocess_ms=%s "
+        "extract_ms=%s tampering_ms=%s duplicate_ms=%s verify_ms=%s persist_ms=%s total_ms=%s model=%s",
+        request_id or "-",
+        upload_data["receipt_id"],
+        stage_timings.get("upload_ms"),
+        stage_timings.get("preprocess_ms"),
+        stage_timings.get("extract_ms"),
+        stage_timings.get("tampering_ms"),
+        stage_timings.get("duplicate_ms"),
+        stage_timings.get("verify_ms"),
+        stage_timings.get("persist_ms"),
+        stage_timings.get("total_ms"),
+        stage_timings.get("model_used") or "-",
+    )
+    print(
+        "[timing] upload_analyze receipt_id=%s upload_ms=%s preprocess_ms=%s extract_ms=%s "
+        "tampering_ms=%s duplicate_ms=%s verify_ms=%s persist_ms=%s total_ms=%s"
+        % (
+            upload_data["receipt_id"],
+            stage_timings.get("upload_ms"),
+            stage_timings.get("preprocess_ms"),
+            stage_timings.get("extract_ms"),
+            stage_timings.get("tampering_ms"),
+            stage_timings.get("duplicate_ms"),
+            stage_timings.get("verify_ms"),
+            stage_timings.get("persist_ms"),
+            stage_timings.get("total_ms"),
+        ),
+        flush=True,
+    )
+
     _emit(
         "finalizing",
         "done",
         {
             "duration_ms": round((time.perf_counter() - t_fin0) * 1000, 1),
-            "total_ms": round((time.perf_counter() - pipeline_t0) * 1000, 1),
+            "total_ms": stage_timings["total_ms"],
+            "timings": stage_timings,
         },
     )
     return final_payload
@@ -444,16 +687,32 @@ async def _run_analyze_pipeline(
 
 @api_router.post("/receipts/analyze")
 async def analyze_uploaded_receipt(
+    request: Request,
+    response: Response,
     file: UploadFile = File(...),
     user: dict = Depends(get_current_user),
 ):
+    rid = _get_req_id(request)
     user_id = user["uid"]
 
     # Validate and store the original upload.
+    t_up0 = time.perf_counter()
     upload_data = await save_receipt(file, user_id)
+    upload_ms = round((time.perf_counter() - t_up0) * 1000, 1)
+    timings: dict[str, Any] = {}
 
     try:
-        return await _run_analyze_pipeline(upload_data, user_id)
+        payload = await _run_analyze_pipeline(
+            upload_data,
+            user_id,
+            upload_ms=upload_ms,
+            request_id=rid,
+            timings_out=timings,
+        )
+        server_timing = _format_server_timing(timings)
+        if server_timing:
+            response.headers["Server-Timing"] = server_timing
+        return payload
 
     except HTTPException:
         # Clean up stored file if a known HTTPException happens mid-pipeline
@@ -462,20 +721,21 @@ async def analyze_uploaded_receipt(
 
     except Exception as exc:
         _cleanup_uploaded_blob(upload_data)
-
-        print(f"Receipt analysis failed: {type(exc).__name__}: {exc}")
+        logger.exception("Receipt analysis failed [request_id=%s]", rid)
 
         raise HTTPException(
             status_code=500,
             detail="Receipt analysis failed. Please try again.",
-        )
+        ) from exc
 
 
 @api_router.post("/receipts/analyze/stream")
 async def analyze_uploaded_receipt_stream(
+    request: Request,
     file: UploadFile = File(...),
     user: dict = Depends(get_current_user),
 ):
+    rid = _get_req_id(request)
     user_id = user["uid"]
     t_up0 = time.perf_counter()
     upload_data = await save_receipt(file, user_id)
@@ -494,13 +754,19 @@ async def analyze_uploaded_receipt_stream(
 
     async def _worker() -> None:
         try:
-            payload = await _run_analyze_pipeline(upload_data, user_id, emit_stage=_emit_stage)
+            payload = await _run_analyze_pipeline(
+                upload_data,
+                user_id,
+                emit_stage=_emit_stage,
+                upload_ms=upload_ms,
+                request_id=rid,
+            )
             _enqueue("result", payload)
         except Exception as exc:
             _cleanup_uploaded_blob(upload_data)
-            print(f"Streaming receipt analysis failed: {type(exc).__name__}: {exc}")
+            logger.exception("Streaming receipt analysis failed [request_id=%s]", rid)
             detail = exc.detail if isinstance(exc, HTTPException) else "Receipt analysis failed. Please try again."
-            _enqueue("error", {"detail": str(detail)})
+            _enqueue("error", {"detail": str(detail), "request_id": rid})
         finally:
             loop.call_soon_threadsafe(queue.put_nowait, None)
 
@@ -878,7 +1144,7 @@ async def receipt_details(
     receipt_id: str,
     user: dict = Depends(get_current_user),
 ):
-    record = _get_owned_receipt_or_raise(receipt_id, user)
+    record = _get_owned_receipt_or_raise(receipt_id, user, include_deleted=True)
     return _serialize_receipt_response(record)
 
 
@@ -1271,7 +1537,7 @@ async def receipt_original_file(
     format: str | None = Query(default=None),
     user: dict = Depends(get_current_user),
 ):
-    record = _get_owned_receipt_or_raise(receipt_id, user, include_deleted=False, require_result=False)
+    record = _get_owned_receipt_or_raise(receipt_id, user, include_deleted=True, require_result=False)
     stored_key = record.get("stored_filename") or ""
     if bool(record.get("file_missing")) or not stored_key:
         raise HTTPException(status_code=404, detail="Receipt file not found.")
@@ -1401,9 +1667,85 @@ async def permanent_remove_receipt(
 async def list_my_audit_log(
     page: int = Query(default=1, ge=1),
     page_size: int = Query(default=25, ge=1, le=200),
+    action: str | None = Query(default=None),
+    date_from: str | None = Query(default=None),
+    date_to: str | None = Query(default=None),
+    q: str | None = Query(default=None),
+    receipt_id: str | None = Query(default=None),
     user: dict = Depends(get_current_user),
 ):
-    return list_audit_logs(user["uid"], page=page, page_size=page_size)
+    return list_audit_logs(
+        user["uid"],
+        page=page,
+        page_size=page_size,
+        action=action,
+        date_from=date_from,
+        date_to=date_to,
+        q=q,
+        receipt_id=receipt_id,
+    )
+
+
+@api_router.get("/audit/export")
+async def export_my_audit_log_csv(
+    action: str | None = Query(default=None),
+    date_from: str | None = Query(default=None),
+    date_to: str | None = Query(default=None),
+    q: str | None = Query(default=None),
+    receipt_id: str | None = Query(default=None),
+    user: dict = Depends(get_current_user),
+):
+    items = export_audit_logs(
+        user["uid"],
+        action=action,
+        date_from=date_from,
+        date_to=date_to,
+        q=q,
+        receipt_id=receipt_id,
+    )
+    buf = io.StringIO()
+    writer = csv.writer(buf)
+    writer.writerow([
+        "Time",
+        "Action",
+        "Receipt ID",
+        "Merchant",
+        "Amount",
+        "Currency",
+        "Decision",
+        "Decision Source",
+        "Risk Score",
+        "Actor",
+        "Reason Codes",
+        "File SHA-256",
+        "Perceptual Hash",
+        "Perceptual Hash Algorithm",
+    ])
+    for item in items:
+        actor_raw = str(item.get("actor") or "")
+        actor_label = "System" if actor_raw.lower() == "system" else "You"
+        writer.writerow([
+            _safe_csv_cell(item.get("created_at")),
+            _safe_csv_cell(item.get("action")),
+            _safe_csv_cell(item.get("receipt_id")),
+            _safe_csv_cell(item.get("merchant_name")),
+            _safe_csv_cell(item.get("amount")),
+            _safe_csv_cell(item.get("currency")),
+            _safe_csv_cell(item.get("decision")),
+            _safe_csv_cell(item.get("decision_source")),
+            _safe_csv_cell(item.get("risk_score")),
+            _safe_csv_cell(actor_label),
+            _safe_csv_cell(", ".join(item.get("reason_codes") or [])),
+            _safe_csv_cell(item.get("file_hash_sha256")),
+            _safe_csv_cell(item.get("perceptual_hash")),
+            _safe_csv_cell(item.get("perceptual_hash_algo")),
+        ])
+    buf.seek(0)
+    return StreamingResponse(
+        iter([buf.getvalue()]),
+        media_type="text/csv; charset=utf-8",
+        headers={"Content-Disposition": 'attachment; filename="receiptshield-activity-log.csv"'},
+    )
 
 
 app.include_router(api_router)

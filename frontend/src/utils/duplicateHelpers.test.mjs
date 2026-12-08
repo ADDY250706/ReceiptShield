@@ -185,3 +185,28 @@ test('isMissingDuplicateEndpointError identifies 404 and 405 missing endpoints',
   assert.equal(isMissingDuplicateEndpointError({ code: 'NOT_FOUND' }), true);
   assert.equal(isMissingDuplicateEndpointError({ status: 409 }), false);
 });
+
+test('normalizeDuplicateInfo surfaces exactFileHistory and visualDeletedNote without blocking', () => {
+  const info = normalizeDuplicateInfo({
+    receipt_id: 'r-reupload',
+    verification: {
+      duplicate: {
+        exact_file: { status: 'CLEAR', matched_receipt_id: null },
+        exact_file_history: {
+          status: 'MATCH',
+          permanently_deleted: true,
+          message: 'This exact file was uploaded before and permanently deleted on 08 Dec 2026, 04:42.',
+        },
+        visual_similarity: {
+          status: 'POTENTIAL_MATCH',
+          permanently_deleted: true,
+        },
+        transaction: { status: 'CLEAR', matched_receipt_id: null },
+      },
+    },
+  });
+  assert.ok(info.exactFileHistory);
+  assert.equal(info.exactFileHistory.status, 'MATCH');
+  assert.equal(info.visualDeletedNote, true);
+  assert.equal(info.isUnresolved, false);
+});

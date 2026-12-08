@@ -8,6 +8,7 @@ from uuid import uuid4
 
 from fastapi import HTTPException, UploadFile
 
+from backend import config
 from backend.duplicate_detector import compute_dhash_hex_from_bytes
 from backend.storage import (
     StorageUnavailableError,
@@ -99,5 +100,6 @@ async def save_receipt(file: UploadFile, user_id: str) -> dict:
         "file_size": len(file_bytes),
         "sha256": sha256_hash,
         "visual_dhash": visual_dhash,
+        "phash_algorithm": config.PHASH_ALGORITHM,
         "file_bytes": file_bytes,
     }

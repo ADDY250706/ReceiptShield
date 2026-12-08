@@ -173,6 +173,13 @@ export default function DuplicateCompareCard({
         {activeMatch && activeMatch.matchedReceiptDeleted ? (
           <div className="flex items-center gap-2 flex-wrap">
             <StatusPill label="Matches a deleted receipt" tone="amber" showIcon />
+            <Link
+              to={`/receipts/${activeMatch.matched_receipt_id}`}
+              className="inline-flex items-center gap-1 text-[12px] font-semibold text-primary dark:text-active-nav-text hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary rounded"
+            >
+              View ({formatShortReceiptId(activeMatch.matched_receipt_id)})
+              <ExternalLink className="h-3.5 w-3.5" aria-hidden="true" />
+            </Link>
             {onRestoreDeletedMatch && (
               <button
                 type="button"

@@ -2,11 +2,15 @@
 
 from __future__ import annotations
 
+import logging
 import os
 import threading
 from typing import Any
+import uuid
 
 from supabase import Client, create_client
+
+logger = logging.getLogger("receiptshield.storage")
 
 
 class StorageUnavailableError(RuntimeError):
@@ -81,7 +85,8 @@ def save_receipt_bytes(
     except StorageUnavailableError:
         raise
     except Exception as exc:
-        raise StorageUnavailableError(f"Failed to upload object to Supabase Storage: {type(exc).__name__}") from exc
+        logger.exception("Supabase Storage upload failed for key %s", storage_key)
+        raise StorageUnavailableError("Failed to upload object to Supabase Storage.") from exc
 
 
 def read_receipt_bytes(storage_key: str) -> bytes | None:
@@ -97,7 +102,8 @@ def read_receipt_bytes(storage_key: str) -> bytes | None:
     except Exception as exc:
         if _is_not_found_error(exc):
             return None
-        raise StorageUnavailableError(f"Failed to read object from Supabase Storage: {type(exc).__name__}") from exc
+        logger.exception("Supabase Storage read failed for key %s", storage_key)
+        raise StorageUnavailableError("Failed to read object from Supabase Storage.") from exc
 
 
 def delete_receipt_bytes(storage_key: str) -> bool:
@@ -114,6 +120,7 @@ def delete_receipt_bytes(storage_key: str) -> bool:
             err_msg = str(res["error"]).lower()
             if "not found" in err_msg or "404" in err_msg:
                 return True
+            logger.error("Supabase Storage remove reported error for key %s: %s", storage_key, res.get("error"))
             raise StorageUnavailableError("Supabase Storage remove reported an error.")
         return True
     except StorageUnavailableError:
@@ -121,7 +128,8 @@ def delete_receipt_bytes(storage_key: str) -> bool:
     except Exception as exc:
         if _is_not_found_error(exc):
             return True
-        raise StorageUnavailableError(f"Failed to delete object from Supabase Storage: {type(exc).__name__}") from exc
+        logger.exception("Supabase Storage delete failed for key %s", storage_key)
+        raise StorageUnavailableError("Failed to delete object from Supabase Storage.") from exc
 
 
 def create_signed_download_url(
@@ -141,8 +149,59 @@ def create_signed_download_url(
             url = res.get("signedURL") or res.get("signedUrl") or res.get("signed_url")
             if url:
                 return str(url)
+        logger.error("Supabase Storage create_signed_url returned unexpected payload for key %s", storage_key)
         raise StorageUnavailableError("Supabase Storage did not return a signed URL.")
     except StorageUnavailableError:
         raise
     except Exception as exc:
-        raise StorageUnavailableError(f"Failed to create signed URL from Supabase Storage: {type(exc).__name__}") from exc
+        logger.exception("Supabase Storage signed URL creation failed for key %s", storage_key)
+        raise StorageUnavailableError("Failed to create signed URL from Supabase Storage.") from exc
+
+
+def check_storage_health(*, run_roundtrip: bool = False) -> tuple[bool, str]:
+    """Verify Supabase Storage env vars, private bucket existence, and optional upload/delete round-trip."""
+    url = os.getenv("SUPABASE_URL", "").strip()
+    key = os.getenv("SUPABASE_SERVICE_ROLE_KEY", "").strip()
+    bucket_name = os.getenv("SUPABASE_BUCKET", "receipts").strip() or "receipts"
+    if not url:
+        return False, "Missing SUPABASE_URL"
+    if not key:
+        return False, "Missing SUPABASE_SERVICE_ROLE_KEY"
+
+    try:
+        with _CLIENT_LOCK:
+            global _CACHED_CLIENT, _CACHED_URL, _CACHED_KEY
+            if _CACHED_CLIENT is None or _CACHED_URL != url or _CACHED_KEY != key:
+                _CACHED_CLIENT = create_client(url, key)
+                _CACHED_URL = url
+                _CACHED_KEY = key
+            client = _CACHED_CLIENT
+
+        bucket_meta = client.storage.get_bucket(bucket_name)
+        if not bucket_meta:
+            return False, f"Bucket '{bucket_name}' not found (check SUPABASE_BUCKET)"
+
+        if run_roundtrip:
+            # Tiny 1x1 transparent PNG so buckets restricted to image/png accept the probe.
+            probe_png = (
+                b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01"
+                b"\x08\x06\x00\x00\x00\x1f\x15c4\x00\x00\x00\nIDATx\x9cc\x00\x01\x00"
+                b"\x00\x05\x00\x01\r\n-\xb4\x00\x00\x00\x00IEND\xaeB`\x82"
+            )
+            probe_key = f"_healthcheck/probe-{uuid.uuid4().hex[:12]}.png"
+            bucket = client.storage.from_(bucket_name)
+            try:
+                bucket.upload(
+                    probe_key,
+                    probe_png,
+                    {"content-type": "image/png", "upsert": "true"},
+                )
+            finally:
+                try:
+                    bucket.remove([probe_key])
+                except Exception:
+                    pass
+        return True, "ok"
+    except Exception as exc:
+        logger.exception("Supabase Storage health check failed")
+        return False, f"{type(exc).__name__} (check SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY, SUPABASE_BUCKET)"

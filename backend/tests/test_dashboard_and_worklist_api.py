@@ -311,6 +311,53 @@ def run_tests() -> None:
         assert by_rid["nonexistent-id-xyz"]["status"] == "failed"
         assert by_rid[other_id]["status"] == "failed"
 
+        # 7. Fixed-timestamp avg_time_to_review_seconds regression checks:
+        #    active human-reviewed only; restore keeps reviewed_at; reopen clears reviewed_at.
+        with database.get_connection() as conn:
+            conn.execute(
+                """
+                UPDATE receipts
+                SET checked_at = TIMESTAMP '2026-12-06 10:00:00+00',
+                    reviewed_at = TIMESTAMP '2026-12-06 10:01:00+00',
+                    review_status = 'approved',
+                    decision_source = 'user',
+                    final_decision = 'passed'
+                WHERE receipt_id = %s
+                """,
+                (id2,),
+            )
+            conn.execute(
+                """
+                UPDATE receipts
+                SET checked_at = TIMESTAMP '2026-12-06 10:00:00+00',
+                    reviewed_at = TIMESTAMP '2026-12-06 10:03:00+00',
+                    review_status = 'rejected',
+                    decision_source = 'user',
+                    final_decision = 'rejected'
+                WHERE receipt_id = %s
+                """,
+                (id3,),
+            )
+
+        period_stats = client.get("/api/stats?from=2026-12-01&to=2026-12-31&compare=false").json()
+        assert abs(float(period_stats["avg_time_to_review_seconds"]) - 120.0) < 0.01, period_stats
+
+        # Soft delete + restore id3 must preserve reviewed_at cleanly
+        assert client.delete(f"/api/receipts/{id3}").status_code == 200
+        period_deleted = client.get("/api/stats?from=2026-12-01&to=2026-12-31&compare=false").json()
+        assert abs(float(period_deleted["avg_time_to_review_seconds"]) - 60.0) < 0.01, period_deleted
+
+        assert client.post(f"/api/receipts/{id3}/restore").status_code == 200
+        period_restored = client.get("/api/stats?from=2026-12-01&to=2026-12-31&compare=false").json()
+        assert abs(float(period_restored["avg_time_to_review_seconds"]) - 120.0) < 0.01, period_restored
+
+        # Reopen (undo manual decision) id3 must clear reviewed_at
+        assert client.post(f"/api/receipts/{id3}/decision/undo").status_code == 200
+        reopened_row = database.get_receipt_by_id(id3)
+        assert reopened_row is not None and reopened_row.get("reviewed_at") is None
+        period_reopened = client.get("/api/stats?from=2026-12-01&to=2026-12-31&compare=false").json()
+        assert abs(float(period_reopened["avg_time_to_review_seconds"]) - 60.0) < 0.01, period_reopened
+
     finally:
         app.dependency_overrides.clear()
         _cleanup([uid, other_uid])

@@ -29,6 +29,7 @@ function createInitialStageStates() {
 }
 
 function getFriendlyUploadError(err) {
+  const refSuffix = err?.requestId ? ` (Ref: ${err.requestId})` : '';
   switch (err?.code) {
     case 'UNSUPPORTED_TYPE':
     case 'FILE_TOO_LARGE':
@@ -56,12 +57,12 @@ function getFriendlyUploadError(err) {
     case 'SERVICE_UNAVAILABLE':
       return {
         title: 'Verification temporarily unavailable',
-        message: 'We could not reach the verification service right now. Please try again.',
+        message: `${err?.message || 'We could not reach the verification service right now. Please try again.'}${refSuffix}`,
       };
     default:
       return {
         title: 'Receipt check could not finish',
-        message: err?.message || 'Something interrupted the verification. Please try again.',
+        message: `${err?.message || 'Something interrupted the verification. Please try again.'}${refSuffix}`,
       };
   }
 }
@@ -167,7 +168,7 @@ export default function UploadPage() {
     try {
       const result = await analyzeReceipt(selectedFile, {
         signal: controller.signal,
-        timeoutMs: 60000,
+        timeoutMs: 120000,
         onStatusChange: (nextStatus) => setProcessingStatus(nextStatus),
         onStage: ({ stage, status, meta }) => {
           setStageStates((prev) => ({

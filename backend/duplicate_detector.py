@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from decimal import Decimal
 
+from backend import config
 from backend.currency import (
     quantize_decimal,
     to_decimal,
@@ -12,6 +13,7 @@ from backend.currency import (
 )
 from backend.database import (
     find_exact_duplicate,
+    find_purged_audit_history,
     get_connection,
     get_dismissed_match_ids,
 )
@@ -306,6 +308,7 @@ def check_visual_duplicate(
             "similarity": best_sim,
             "matched_receipt_id": best_id,
             "matched_receipt_deleted": best_deleted,
+            "permanently_deleted": False,
         }
 
     return {
@@ -313,7 +316,45 @@ def check_visual_duplicate(
         "similarity": best_sim if best_id else 0.0,
         "matched_receipt_id": None,
         "matched_receipt_deleted": False,
+        "permanently_deleted": False,
     }
+
+
+def _check_purged_visual_candidates(
+    target_hash: int | None,
+    candidates: list[dict],
+) -> dict | None:
+    if target_hash is None or not candidates:
+        return None
+    best = None
+    best_sim = 0.0
+    for cand in candidates:
+        algo = cand.get("perceptual_hash_algo")
+        if algo and algo != config.PHASH_ALGORITHM:
+            continue
+        raw_h = cand.get("perceptual_hash")
+        if not raw_h:
+            continue
+        try:
+            cand_hash = int(str(raw_h), 16)
+        except ValueError:
+            continue
+        dist = (target_hash ^ cand_hash).bit_count()
+        sim = round(1.0 - (dist / 64.0), 4)
+        if sim > best_sim:
+            best_sim = sim
+            best = cand
+    if best and best_sim >= 0.88:
+        return {
+            "status": "MATCH" if best_sim >= 0.95 else "POTENTIAL_MATCH",
+            "similarity": best_sim,
+            "matched_receipt_id": best["receipt_id"],
+            "matched_receipt_deleted": False,
+            "permanently_deleted": True,
+            "deleted_at": best.get("deleted_at"),
+            "deleted_action": best.get("action"),
+        }
+    return None
 
 
 def detect_file_duplicates(
@@ -323,7 +364,7 @@ def detect_file_duplicates(
     exclude_receipt_id: str | None = None,
     dismissed_ids: set[str] | None = None,
 ) -> dict:
-    """Run exact-file and visual-similarity duplicate checks (independent of OCR/parsing)."""
+    """Run exact-file, visual-similarity, and permanently-deleted audit history checks."""
     eff_dismissed = (
         dismissed_ids
         if dismissed_ids is not None
@@ -333,8 +374,9 @@ def detect_file_duplicates(
             else set()
         )
     )
+    sha = upload_data.get("sha256")
     exact = check_exact_duplicate(
-        upload_data.get("sha256"),
+        sha,
         user_id,
         exclude_receipt_id=exclude_receipt_id,
         dismissed_ids=eff_dismissed,
@@ -345,8 +387,57 @@ def detect_file_duplicates(
         exclude_receipt_id=exclude_receipt_id,
         dismissed_ids=eff_dismissed,
     )
+
+    exact_history = {
+        "status": "CLEAR",
+        "matched_receipt_id": None,
+        "deleted_at": None,
+    }
+
+    need_exact_history = exact.get("status") != "MATCH" and bool(sha)
+    need_visual_history = (
+        visual.get("status") == "CLEAR"
+        and bool(upload_data.get("visual_dhash"))
+    )
+    if (need_exact_history or need_visual_history) and user_id:
+        purged = find_purged_audit_history(
+            user_id,
+            sha256=sha if need_exact_history else None,
+            visual_dhash=upload_data.get("visual_dhash") if need_visual_history else None,
+            exclude_receipt_id=exclude_receipt_id,
+        )
+        if need_exact_history and purged.get("exact"):
+            from backend.risk_engine import format_deleted_timestamp_label
+
+            ex = purged["exact"]
+            ts_label = format_deleted_timestamp_label(ex.get("deleted_at"))
+            msg = (
+                f"This exact file was uploaded before and permanently deleted on {ts_label}."
+                if ts_label
+                else "This exact file was uploaded before and permanently deleted."
+            )
+            exact_history = {
+                "status": "MATCH",
+                "matched_receipt_id": ex["receipt_id"],
+                "deleted_at": ex.get("deleted_at"),
+                "action": ex.get("action"),
+                "permanently_deleted": True,
+                "message": msg,
+            }
+        if need_visual_history and purged.get("visual_candidates"):
+            try:
+                target_int = int(str(upload_data["visual_dhash"]), 16)
+            except ValueError:
+                target_int = None
+            vis_purged = _check_purged_visual_candidates(
+                target_int, purged["visual_candidates"]
+            )
+            if vis_purged is not None:
+                visual = vis_purged
+
     return {
         "exact_file": exact,
+        "exact_file_history": exact_history,
         "visual_similarity": visual,
     }
 
@@ -358,7 +449,7 @@ def detect_duplicates(
     *,
     exclude_receipt_id: str | None = None,
 ):
-    """Run exact-file, transaction, and visual-similarity duplicate checks."""
+    """Run exact-file, purged-history, transaction, and visual-similarity duplicate checks."""
     dismissed_ids = (
         get_dismissed_match_ids(exclude_receipt_id, user_id)
         if exclude_receipt_id
@@ -381,6 +472,7 @@ def detect_duplicates(
 
     return {
         "exact_file": file_dups["exact_file"],
+        "exact_file_history": file_dups["exact_file_history"],
         "transaction": transaction,
         "visual_similarity": file_dups["visual_similarity"],
     }

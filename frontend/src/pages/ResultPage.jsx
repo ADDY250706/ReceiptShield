@@ -4,6 +4,7 @@ import {
   AlertTriangle,
   Check,
   CheckCircle2,
+  Clock,
   Copy,
   Download,
   HelpCircle,
@@ -27,6 +28,7 @@ import {
   confirmReceiptCurrency,
   deleteReceipt,
   downloadAuditReport,
+  getAuditLogs,
   getReceipt,
   restoreReceipt,
   submitDuplicateDecision,
@@ -43,6 +45,7 @@ import {
 import { formatReviewedDateShort } from '../utils/formatDate';
 import {
   DUPLICATE_UNAVAILABLE_MESSAGE,
+  formatUploadTimestamp,
   getDisplayReceiptSummary,
   isMissingDuplicateEndpointError,
   normalizeDuplicateInfo,
@@ -77,8 +80,32 @@ function DetailValue({ field, formatter }) {
   );
 }
 
-function DuplicateRow({ label, entry }) {
-  const badge = getCheckStatusBadge(entry?.status || 'NOT_CHECKED');
+const AUDIT_ACTION_LABELS = {
+  UPLOADED: 'Uploaded',
+  IMPORTED: 'Imported',
+  DECISION_AUTO: 'Auto-decision',
+  APPROVED: 'Approved',
+  REJECTED: 'Rejected',
+  REOPENED: 'Reopened',
+  DECISION_UNDONE: 'Decision undone',
+  CURRENCY_CONFIRMED: 'Currency confirmed',
+  DUPLICATE_CONFIRMED: 'Marked duplicate',
+  DUPLICATE_DISMISSED: 'Dismissed duplicate',
+  DUPLICATE_UNDONE: 'Duplicate decision undone',
+  PAID_OUT: 'Marked paid',
+  DELETED: 'Moved to Recently deleted',
+  RESTORED: 'Restored',
+  PERMANENTLY_DELETED: 'Deleted forever',
+  PURGED: 'Purged after retention',
+};
+
+function DuplicateRow({ label, entry, historyEntry = null }) {
+  const effectiveEntry =
+    entry?.status !== 'MATCH' && historyEntry?.status === 'MATCH' ? historyEntry : entry;
+  const badge =
+    entry?.status !== 'MATCH' && historyEntry?.status === 'MATCH'
+      ? { label: 'Previously uploaded', tone: 'amber' }
+      : getCheckStatusBadge(effectiveEntry?.status || 'NOT_CHECKED');
   const matchedId = entry?.matched_receipt_id;
 
   return (
@@ -94,6 +121,14 @@ function DuplicateRow({ label, entry }) {
             >
               {matchedId}
             </Link>
+          </p>
+        )}
+        {!matchedId && entry?.status !== 'MATCH' && historyEntry?.status === 'MATCH' && (
+          <p className="mt-0.5 text-[13px] text-muted">{historyEntry.message}</p>
+        )}
+        {!matchedId && entry?.permanently_deleted && entry?.status in { MATCH: 1, POTENTIAL_MATCH: 1 } && (
+          <p className="mt-0.5 text-[13px] text-muted">
+            Earlier visually similar receipt was permanently deleted.
           </p>
         )}
       </div>
@@ -137,7 +172,9 @@ export default function ResultPage() {
   const [dupModalError, setDupModalError] = useState('');
   const [deleteConfirmOpen, setDeleteConfirmOpen] = useState(false);
   const [deleting, setDeleting] = useState(false);
+  const [restoringReceipt, setRestoringReceipt] = useState(false);
   const [restoringMatchId, setRestoringMatchId] = useState(null);
+  const [auditHistory, setAuditHistory] = useState([]);
 
   const loadReceipt = useCallback(async () => {
     setLoading(true);
@@ -147,8 +184,12 @@ export default function ResultPage() {
     setCurrencyServerNotice('');
     setDupActionError('');
     try {
-      const res = await getReceipt(id);
+      const [res, auditRes] = await Promise.all([
+        getReceipt(id),
+        getAuditLogs({ receiptId: id, pageSize: 25 }).catch(() => null),
+      ]);
       setData(res);
+      setAuditHistory(Array.isArray(auditRes?.items) ? auditRes.items : []);
       const sym = res?.receipt?.currency_symbol ?? res?.currency_symbol ?? null;
       setSelectedCurrencyInput(guessLikelyCurrency(sym));
 
@@ -235,12 +276,28 @@ export default function ResultPage() {
             showToast(err?.message || 'Could not restore receipt.', 'error');
           }
         },
+        secondaryActionLabel: 'View',
+        onSecondaryAction: () => navigate('/deleted'),
       });
       navigate('/receipts', { replace: true });
     } catch (err) {
       showToast(err?.message || 'Failed to delete receipt.', 'error');
     } finally {
       setDeleting(false);
+    }
+  }
+
+  async function handleRestoreThisReceipt() {
+    if (!data?.receipt_id || restoringReceipt) return;
+    setRestoringReceipt(true);
+    try {
+      await restoreReceipt(data.receipt_id);
+      showToast('Restored');
+      await loadReceipt();
+    } catch (err) {
+      showToast(err?.message || 'Could not restore receipt.', 'error');
+    } finally {
+      setRestoringReceipt(false);
     }
   }
 
@@ -523,10 +580,17 @@ export default function ResultPage() {
     } by ${decActorName}${decDateLabel ? ` on ${decDateLabel}` : ''}`;
   }
 
+  const isDeleted = Boolean(data.deleted_at);
+  const daysLeft = data.days_left ?? 0;
+
   const dupStatus = getOverallDuplicateStatus(duplicate);
   const duplicateExplanation =
     dupStatus === 'MATCH'
       ? 'Matching receipt already exists in your records.'
+      : duplicateInfo.exactFileHistory?.message
+      ? duplicateInfo.exactFileHistory.message
+      : duplicateInfo.visualDeletedNote
+      ? 'Visually similar receipt detected (earlier receipt was permanently deleted).'
       : dupStatus === 'POTENTIAL_MATCH'
       ? 'Visually similar receipt found; confirm before approving.'
       : dupStatus === 'PASS' || dupStatus === 'CLEAR'
@@ -691,7 +755,7 @@ export default function ResultPage() {
     </div>
   );
 
-  const headerActions = (
+  const headerActions = isDeleted ? null : (
     <div className="flex items-center gap-2.5 flex-wrap">
       {decisionInfo.finalDecision === 'needs_review' && (
         <>
@@ -800,6 +864,42 @@ export default function ResultPage() {
       headerActions={headerActions}
     >
       <div className="space-y-6">
+        {isDeleted && (
+          <div
+            role="region"
+            aria-label="Deleted receipt banner"
+            className="rounded-[16px] border border-[var(--dot-amber)]/45 bg-[var(--warning-bg)] px-5 py-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+          >
+            <div className="flex items-start gap-3 min-w-0">
+              <Trash2
+                className="h-5 w-5 shrink-0 mt-0.5 text-[var(--warning-text)]"
+                aria-hidden="true"
+              />
+              <div className="min-w-0">
+                <p className="text-[14px] font-bold text-[var(--warning-text)]">
+                  Deleted, {daysLeft === 1 ? '1 day' : `${daysLeft} days`} left
+                </p>
+                <p className="mt-0.5 text-[13px] text-[var(--warning-text)]/90">
+                  Deleted receipts are removed for good after 30 days. Restore it to resume reviewing or export its report.
+                </p>
+              </div>
+            </div>
+            <button
+              type="button"
+              disabled={restoringReceipt}
+              onClick={handleRestoreThisReceipt}
+              className="rs-btn-secondary !py-2 !px-3.5 text-[13px] shrink-0 self-start sm:self-center"
+            >
+              {restoringReceipt ? (
+                <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
+              ) : (
+                <RotateCcw className="h-4 w-4" aria-hidden="true" />
+              )}
+              Restore
+            </button>
+          </div>
+        )}
+
         {reportError && (
           <ErrorBanner
             title="Report download failed"
@@ -1219,6 +1319,19 @@ export default function ResultPage() {
                     restoringMatchId={restoringMatchId}
                   />
                 </div>
+              ) : duplicateInfo.exactFileHistory || duplicateInfo.visualDeletedNote ? (
+                <div className="mt-4 rounded-[12px] border border-[var(--dot-amber)]/40 bg-[var(--warning-bg)]/60 p-4 space-y-1.5">
+                  {duplicateInfo.exactFileHistory?.message && (
+                    <p className="text-[13px] font-medium text-[var(--warning-text)]">
+                      {duplicateInfo.exactFileHistory.message}
+                    </p>
+                  )}
+                  {duplicateInfo.visualDeletedNote && (
+                    <p className="text-[13px] font-medium text-[var(--warning-text)]">
+                      Visually similar receipt detected (earlier receipt was permanently deleted).
+                    </p>
+                  )}
+                </div>
               ) : (
                 <p className="mt-3 text-[14px] text-muted">
                   No matching duplicate submissions were detected for this receipt.
@@ -1232,7 +1345,11 @@ export default function ResultPage() {
                 Duplicate checks
               </h2>
               <div className="mt-3 divide-y divide-line">
-                <DuplicateRow label="Exact file" entry={duplicate.exact_file} />
+                <DuplicateRow
+                  label="Exact file"
+                  entry={duplicate.exact_file}
+                  historyEntry={duplicate.exact_file_history}
+                />
                 <DuplicateRow label="Visually similar" entry={duplicate.visual_similarity} />
                 <DuplicateRow label="Same transaction" entry={duplicate.transaction} />
               </div>
@@ -1385,6 +1502,53 @@ export default function ResultPage() {
                   </dd>
                 </div>
               </dl>
+            </section>
+
+            {/* Receipt History (read-only audit log) */}
+            <section className="rs-card p-6 sm:p-7" aria-labelledby="history-heading">
+              <div className="flex items-center justify-between gap-2">
+                <h2 id="history-heading" className="text-[16px] font-bold text-ink">
+                  History
+                </h2>
+                <Link
+                  to="/reports?tab=activity"
+                  className="text-[12px] font-semibold text-primary dark:text-active-nav-text hover:underline"
+                >
+                  View activity log
+                </Link>
+              </div>
+              {auditHistory.length === 0 ? (
+                <p className="mt-3 text-[13px] text-muted">No recorded events yet.</p>
+              ) : (
+                <ul className="mt-3 divide-y divide-line">
+                  {auditHistory.map((ev) => {
+                    const actionLabel =
+                      AUDIT_ACTION_LABELS[ev.action] || String(ev.action || '').replace(/_/g, ' ');
+                    const isSystem = String(ev.actor || '').toLowerCase() === 'system';
+                    return (
+                      <li key={ev.id} className="py-2.5 flex items-start justify-between gap-3">
+                        <div className="min-w-0">
+                          <p className="text-[13px] font-semibold text-ink">{actionLabel}</p>
+                          <p className="text-[12px] text-muted flex items-center gap-1.5 flex-wrap">
+                            <Clock className="h-3 w-3 shrink-0" aria-hidden="true" />
+                            <span>{formatUploadTimestamp(ev.created_at)}</span>
+                            <span aria-hidden="true">·</span>
+                            <span>{isSystem ? 'System' : 'You'}</span>
+                          </p>
+                        </div>
+                        {ev.decision && (
+                          <span className="shrink-0 rounded-full bg-soft px-2.5 py-0.5 text-[11px] font-semibold text-muted">
+                            {ev.decision}
+                            {ev.risk_score !== null && ev.risk_score !== undefined
+                              ? ` · ${ev.risk_score}`
+                              : ''}
+                          </span>
+                        )}
+                      </li>
+                    );
+                  })}
+                </ul>
+              )}
             </section>
           </div>
         </div>

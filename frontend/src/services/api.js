@@ -19,11 +19,12 @@ export function clearReceiptCache() {
 }
 
 export class ApiError extends Error {
-  constructor(code, message, status = null) {
+  constructor(code, message, status = null, requestId = null) {
     super(message);
     this.name = 'ApiError';
     this.code = code;
     this.status = status;
+    this.requestId = requestId || null;
   }
 }
 
@@ -126,16 +127,29 @@ function extractServerDetail(payload) {
 function handleHttpError(status, payload, requestInfo = {}) {
   const detailText = extractServerDetail(payload);
   const sanitizedDetail = detailText ? sanitizeErrorMessage(detailText, '') : '';
+  const requestId =
+    typeof payload?.request_id === 'string' && payload.request_id.trim()
+      ? payload.request_id.trim()
+      : requestInfo.requestId || null;
 
   if (status >= 500) {
     console.error(
-      `API 5xx response (${status}) for ${requestInfo.method || 'GET'} ${requestInfo.url || ''}:`,
+      `API 5xx response (${status}, ref=${requestId || '-'}) for ${requestInfo.method || 'GET'} ${requestInfo.url || ''}:`,
       requestInfo.rawBody ?? payload
     );
+    if (status === 503) {
+      return new ApiError(
+        'SERVICE_UNAVAILABLE',
+        sanitizedDetail || 'The verification service is temporarily unavailable. Please try again.',
+        status,
+        requestId
+      );
+    }
     return new ApiError(
       'SERVER_ERROR',
       'The server hit an error. Try again, or contact support.',
-      status
+      status,
+      requestId
     );
   }
 
@@ -250,10 +264,13 @@ async function parseErrorResponse(response, method, requestUrl) {
   } catch {
     payload = null;
   }
+  const headerReqId =
+    typeof response.headers?.get === 'function' ? response.headers.get('X-Request-ID') : null;
   const err = handleHttpError(response.status, payload, {
     method,
     url: response.url || requestUrl,
     rawBody,
+    requestId: headerReqId,
   });
   err.url = response.url || requestUrl;
   return err;
@@ -296,7 +313,7 @@ function parseSseEventBlock(blockText) {
 export async function analyzeReceipt(file, options = {}) {
   await validateReceiptFile(file);
 
-  const timeoutMs = Number(options.timeoutMs ?? 60000);
+  const timeoutMs = Number(options.timeoutMs ?? 120000);
   const controller = new AbortController();
   const timedOutRef = { current: false };
   const externalSignal = options.signal;
@@ -403,7 +420,9 @@ export async function analyzeReceipt(file, options = {}) {
               sanitizeErrorMessage(
                 evt.data?.detail,
                 'We could not finish checking this receipt. Please try again with a clearer file.'
-              )
+              ),
+              null,
+              evt.data?.request_id || null
             );
           }
         }
@@ -832,7 +851,7 @@ export async function deleteReceipt(receiptId) {
     throw await parseErrorResponse(response, 'DELETE', requestUrl);
   }
 
-  receiptCache.delete(receiptId);
+  clearReceiptCache();
   if (response.status === 204) {
     return null;
   }
@@ -843,7 +862,7 @@ export async function restoreReceipt(receiptId) {
   const payload = await requestJson(`/api/receipts/${encodeURIComponent(receiptId)}/restore`, {
     method: 'POST',
   });
-  receiptCache.delete(receiptId);
+  clearReceiptCache();
   return payload;
 }
 
@@ -856,18 +875,65 @@ export async function permanentDeleteReceipt(receiptId) {
     throw await parseErrorResponse(response, 'DELETE', requestUrl);
   }
 
-  receiptCache.delete(receiptId);
+  clearReceiptCache();
   if (response.status === 204) {
     return null;
   }
   return response.json().catch(() => null);
 }
 
-export async function getAuditLogs({ page = 1, pageSize = 25 } = {}) {
+export async function getAuditLogs({
+  page = 1,
+  pageSize = 25,
+  action = '',
+  dateFrom = '',
+  dateTo = '',
+  q = '',
+  receiptId = '',
+} = {}) {
   const params = new URLSearchParams({
     page: String(page),
     page_size: String(pageSize),
   });
+  if (action && String(action).trim()) params.set('action', String(action).trim());
+  if (dateFrom && String(dateFrom).trim()) params.set('date_from', String(dateFrom).trim());
+  if (dateTo && String(dateTo).trim()) params.set('date_to', String(dateTo).trim());
+  if (q && String(q).trim()) params.set('q', String(q).trim());
+  if (receiptId && String(receiptId).trim()) params.set('receipt_id', String(receiptId).trim());
   return requestJson(`/api/audit?${params.toString()}`, { method: 'GET' });
+}
+
+export async function exportAuditCsv({
+  action = '',
+  dateFrom = '',
+  dateTo = '',
+  q = '',
+  receiptId = '',
+} = {}) {
+  const params = new URLSearchParams();
+  if (action && String(action).trim()) params.set('action', String(action).trim());
+  if (dateFrom && String(dateFrom).trim()) params.set('date_from', String(dateFrom).trim());
+  if (dateTo && String(dateTo).trim()) params.set('date_to', String(dateTo).trim());
+  if (q && String(q).trim()) params.set('q', String(q).trim());
+  if (receiptId && String(receiptId).trim()) params.set('receipt_id', String(receiptId).trim());
+  const qs = params.toString();
+  const path = qs ? `/api/audit/export?${qs}` : '/api/audit/export';
+  const requestUrl = `${API_BASE_URL}${path}`;
+  const response = await authorizedFetch(path, { method: 'GET' });
+  if (!response.ok) {
+    throw await parseErrorResponse(response, 'GET', requestUrl);
+  }
+  const blob = await response.blob();
+  const objectUrl = URL.createObjectURL(blob);
+  try {
+    const link = document.createElement('a');
+    link.href = objectUrl;
+    link.download = 'receiptshield-activity-log.csv';
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+  } finally {
+    setTimeout(() => URL.revokeObjectURL(objectUrl), 1000);
+  }
 }
 

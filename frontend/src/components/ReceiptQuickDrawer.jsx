@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { Link } from 'react-router-dom';
+import { Link, useNavigate } from 'react-router-dom';
 import { CheckCircle2, ExternalLink, ShieldAlert, Trash2, X } from 'lucide-react';
 import { deleteReceipt, getReceipt, restoreReceipt, submitReceiptDecision } from '../services/api';
 import { formatMoney, getFieldInfo } from '../utils/formatters';
@@ -21,6 +21,7 @@ export default function ReceiptQuickDrawer({
 }) {
   const { user } = useAuth();
   const { showToast } = useToast();
+  const navigate = useNavigate();
   const dialogRef = useRef(null);
   const [detail, setDetail] = useState(null);
   const [loading, setLoading] = useState(false);
@@ -173,6 +174,8 @@ export default function ReceiptQuickDrawer({
             showToast(err?.message || 'Could not restore receipt.', 'error');
           }
         },
+        secondaryActionLabel: 'View',
+        onSecondaryAction: () => navigate('/deleted'),
       });
       onReceiptUpdated?.(null, targetId);
       dialogRef.current?.close();

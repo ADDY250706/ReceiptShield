@@ -8,7 +8,10 @@ import logging
 import math
 import os
 from pathlib import Path
+import queue
 import re
+import threading
+import time
 from typing import Any
 
 import psycopg
@@ -22,7 +25,8 @@ from backend.storage import StorageUnavailableError, delete_receipt_bytes
 logger = logging.getLogger(__name__)
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
-MIGRATION_PATH = PROJECT_ROOT / "backend" / "migrations" / "001_init.sql"
+MIGRATIONS_DIR = PROJECT_ROOT / "backend" / "migrations"
+MIGRATION_PATH = MIGRATIONS_DIR / "001_init.sql"
 _PURGE_ADVISORY_LOCK_KEY = 88421019
 
 
@@ -42,28 +46,179 @@ def _get_pg_schema() -> str | None:
     return raw
 
 
-def get_connection():
-    """Return a psycopg connection to Supabase Postgres with sslmode=require and autocommit."""
+_POOL_LOCK = threading.Lock()
+_POOLS: dict[tuple[str, str], queue.LifoQueue[tuple[psycopg.Connection, float]]] = {}
+_MAX_POOL_PER_KEY = 8
+_STALE_PING_SECONDS = 45.0
+
+
+class _PooledConnection:
+    """Context manager returning healthy psycopg connections to a bounded LIFO pool."""
+
+    def __init__(
+        self,
+        pool_key: tuple[str, str],
+        conn: psycopg.Connection,
+        pool: queue.LifoQueue[tuple[psycopg.Connection, float]],
+    ) -> None:
+        self._pool_key = pool_key
+        self._conn = conn
+        self._pool = pool
+        self._returned = False
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._conn, name)
+
+    def __enter__(self) -> "_PooledConnection":
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb) -> None:
+        if self._returned:
+            return
+        self._returned = True
+        try:
+            idle_status = getattr(psycopg.pq.TransactionStatus, "IDLE", None)
+            is_idle = (
+                idle_status is None
+                or self._conn.info.transaction_status == idle_status
+            )
+            if exc_type is not None or self._conn.closed or not is_idle:
+                try:
+                    self._conn.close()
+                except Exception:
+                    pass
+                return
+            self._pool.put_nowait((self._conn, time.monotonic()))
+        except queue.Full:
+            try:
+                self._conn.close()
+            except Exception:
+                pass
+        except Exception:
+            try:
+                self._conn.close()
+            except Exception:
+                pass
+
+
+def _open_fresh_connection(db_url: str, schema: str | None) -> psycopg.Connection:
     conn = psycopg.connect(
-        _get_db_url(),
+        db_url,
         sslmode="require",
         row_factory=dict_row,
         autocommit=True,
         connect_timeout=15,
     )
-    schema = _get_pg_schema()
     if schema:
         with conn.cursor() as cur:
             cur.execute(f'SET search_path TO "{schema}", public')
     return conn
 
 
+def get_connection() -> _PooledConnection:
+    """Borrow a pooled psycopg connection to Supabase Postgres with sslmode=require and autocommit."""
+    db_url = _get_db_url()
+    schema = _get_pg_schema()
+    pool_key = (db_url, schema or "")
+
+    with _POOL_LOCK:
+        pool = _POOLS.get(pool_key)
+        if pool is None:
+            pool = queue.LifoQueue(maxsize=_MAX_POOL_PER_KEY)
+            _POOLS[pool_key] = pool
+
+    while True:
+        try:
+            conn, last_used = pool.get_nowait()
+        except queue.Empty:
+            conn = _open_fresh_connection(db_url, schema)
+            return _PooledConnection(pool_key, conn, pool)
+
+        if conn.closed:
+            continue
+        if (time.monotonic() - last_used) > _STALE_PING_SECONDS:
+            try:
+                with conn.cursor() as cur:
+                    cur.execute("SELECT 1")
+            except Exception:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+                continue
+        return _PooledConnection(pool_key, conn, pool)
+
+
+def check_database_health() -> tuple[bool, str]:
+    """Verify PostgreSQL connectivity with SELECT 1."""
+    if not _get_db_url_optional():
+        return False, "Missing SUPABASE_DB_URL"
+    try:
+        with get_connection() as conn:
+            row = conn.execute("SELECT 1 AS ok").fetchone()
+        return (True, "ok") if row and row.get("ok") == 1 else (False, "SELECT 1 returned unexpected result")
+    except Exception as exc:
+        logger.exception("Database SELECT 1 health check failed")
+        return False, f"{type(exc).__name__} (check SUPABASE_DB_URL)"
+
+
+def _get_db_url_optional() -> str:
+    return os.getenv("SUPABASE_DB_URL", "").strip() or config.SUPABASE_DB_URL
+
+
+def check_required_schema() -> tuple[bool, str]:
+    """Verify receipts, duplicate_dismissals, audit_log tables and required soft-delete columns exist."""
+    required_tables = {"receipts", "duplicate_dismissals", "audit_log"}
+    required_cols = {"owner_uid", "deleted_at", "deleted_by", "purge_after"}
+    target_schema = _get_pg_schema() or "public"
+    try:
+        with get_connection() as conn:
+            t_rows = conn.execute(
+                "SELECT tablename FROM pg_tables WHERE schemaname = %s",
+                (target_schema,),
+            ).fetchall()
+            existing_tables = {r["tablename"] for r in t_rows}
+            missing_tables = sorted(required_tables - existing_tables)
+            if missing_tables:
+                return (
+                    False,
+                    f"Missing table(s) {', '.join(missing_tables)} in schema {target_schema} (run backend/migrations/001_init.sql)",
+                )
+            c_rows = conn.execute(
+                """
+                SELECT table_name, column_name
+                FROM information_schema.columns
+                WHERE table_schema = %s AND table_name IN ('receipts', 'audit_log')
+                """,
+                (target_schema,),
+            ).fetchall()
+            existing_cols = {r["column_name"] for r in c_rows if r["table_name"] == "receipts"}
+            missing_cols = sorted(required_cols - existing_cols)
+            if missing_cols:
+                return (
+                    False,
+                    f"Missing receipts column(s) {', '.join(missing_cols)} (run backend/migrations/001_init.sql)",
+                )
+            audit_cols = {r["column_name"] for r in c_rows if r["table_name"] == "audit_log"}
+            for ac in ("perceptual_hash", "perceptual_hash_algo"):
+                if ac not in audit_cols:
+                    return (
+                        False,
+                        f"Missing audit_log column '{ac}' (run backend/migrations/002_audit_phash_and_indexes.sql)",
+                    )
+        return True, "ok"
+    except Exception as exc:
+        logger.exception("Schema verification failed")
+        return False, f"{type(exc).__name__} (check SUPABASE_DB_URL / backend/migrations/001_init.sql)"
+
+
 def initialize_db():
     """Ensure tables, triggers, indexes, and RLS exist in the configured Postgres schema."""
-    sql_text = MIGRATION_PATH.read_text(encoding="utf-8")
+    sql_files = sorted(MIGRATIONS_DIR.glob("*.sql")) if MIGRATIONS_DIR.is_dir() else [MIGRATION_PATH]
     with get_connection() as connection:
         with connection.cursor() as cur:
-            cur.execute(sql_text)
+            for mf in sql_files:
+                cur.execute(mf.read_text(encoding="utf-8"))
 
 
 def _format_utc_z(raw_ts: datetime | str | None) -> str | None:
@@ -180,6 +335,8 @@ def write_audit_entry(
     currency: str | None = None,
     merchant_name: str | None = None,
     file_hash_sha256: str | None = None,
+    perceptual_hash: str | None = None,
+    perceptual_hash_algo: str | None = None,
     reason_codes: list[str] | None = None,
 ) -> None:
     """
@@ -189,14 +346,20 @@ def write_audit_entry(
     clean_codes = [str(c).strip() for c in (reason_codes or []) if str(c).strip()]
     clean_merchant = str(merchant_name).strip()[:200] if merchant_name else None
     clean_currency = str(currency).strip().upper()[:8] if currency else None
+    clean_phash = str(perceptual_hash).strip().lower() if perceptual_hash else None
+    clean_palgo = (
+        str(perceptual_hash_algo or config.PHASH_ALGORITHM).strip()
+        if clean_phash
+        else None
+    )
     with connection.cursor() as cur:
         cur.execute(
             """
             INSERT INTO audit_log (
                 receipt_id, owner_uid, actor, action, decision, decision_source,
                 risk_score, amount, currency, merchant_name, file_hash_sha256,
-                reason_codes
-            ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s::jsonb)
+                perceptual_hash, perceptual_hash_algo, reason_codes
+            ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s::jsonb)
             """,
             (
                 receipt_id,
@@ -210,9 +373,67 @@ def write_audit_entry(
                 clean_currency,
                 clean_merchant,
                 file_hash_sha256,
+                clean_phash,
+                clean_palgo,
                 json.dumps(clean_codes),
             ),
         )
+
+
+def _build_audit_where(
+    owner_uid: str,
+    *,
+    action: str | None = None,
+    date_from: str | None = None,
+    date_to: str | None = None,
+    q: str | None = None,
+    receipt_id: str | None = None,
+) -> tuple[str, list[Any]]:
+    clauses = ["owner_uid = %s"]
+    params: list[Any] = [owner_uid]
+    if action and action.strip() and action.strip().upper() != "ALL":
+        clauses.append("action = %s")
+        params.append(action.strip().upper())
+    if receipt_id and receipt_id.strip():
+        clauses.append("receipt_id = %s")
+        params.append(receipt_id.strip())
+    if date_from and date_from.strip():
+        from_dt = _parse_filter_bound(date_from, is_end=False)
+        if isinstance(from_dt, datetime):
+            clauses.append("created_at >= %s")
+            params.append(from_dt)
+    if date_to and date_to.strip():
+        to_dt = _parse_filter_bound(date_to, is_end=True)
+        if isinstance(to_dt, datetime):
+            clauses.append("created_at <= %s")
+            params.append(to_dt)
+    if q and q.strip():
+        needle = f"%{q.strip()}%"
+        clauses.append("(receipt_id ILIKE %s OR COALESCE(merchant_name, '') ILIKE %s)")
+        params.extend([needle, needle])
+    return " AND ".join(clauses), params
+
+
+def _serialize_audit_row(r: dict) -> dict:
+    codes = _parse_json_value(r.get("reason_codes"), [])
+    return {
+        "id": int(r["id"]),
+        "receipt_id": r["receipt_id"],
+        "owner_uid": r["owner_uid"],
+        "actor": r["actor"],
+        "action": r["action"],
+        "decision": r.get("decision"),
+        "decision_source": r.get("decision_source"),
+        "risk_score": r.get("risk_score"),
+        "amount": r.get("amount"),
+        "currency": r.get("currency"),
+        "merchant_name": r.get("merchant_name"),
+        "file_hash_sha256": r.get("file_hash_sha256"),
+        "perceptual_hash": r.get("perceptual_hash"),
+        "perceptual_hash_algo": r.get("perceptual_hash_algo"),
+        "reason_codes": codes if isinstance(codes, list) else [],
+        "created_at": _format_utc_z(r.get("created_at")),
+    }
 
 
 def list_audit_logs(
@@ -220,59 +441,162 @@ def list_audit_logs(
     *,
     page: int = 1,
     page_size: int = 25,
+    action: str | None = None,
+    date_from: str | None = None,
+    date_to: str | None = None,
+    q: str | None = None,
+    receipt_id: str | None = None,
 ) -> dict:
-    """Return paginated append-only audit log entries for a single user."""
+    """Return paginated, filtered append-only audit log entries for a single user."""
     eff_page = max(1, int(page or 1))
     eff_size = max(1, min(200, int(page_size or 25)))
     offset = (eff_page - 1) * eff_size
+    where_sql, params = _build_audit_where(
+        owner_uid,
+        action=action,
+        date_from=date_from,
+        date_to=date_to,
+        q=q,
+        receipt_id=receipt_id,
+    )
 
     with get_connection() as connection:
         with connection.cursor() as cur:
             cur.execute(
-                "SELECT COUNT(*) AS cnt FROM audit_log WHERE owner_uid = %s",
-                (owner_uid,),
+                f"SELECT COUNT(*) AS cnt FROM audit_log WHERE {where_sql}",
+                tuple(params),
             )
             total = int(cur.fetchone()["cnt"])
             cur.execute(
-                """
+                f"""
                 SELECT id, receipt_id, owner_uid, actor, action, decision, decision_source,
                        risk_score, amount, currency, merchant_name, file_hash_sha256,
-                       reason_codes, created_at
+                       perceptual_hash, perceptual_hash_algo, reason_codes, created_at
                 FROM audit_log
-                WHERE owner_uid = %s
+                WHERE {where_sql}
                 ORDER BY created_at DESC, id DESC
                 LIMIT %s OFFSET %s
                 """,
-                (owner_uid, eff_size, offset),
+                tuple(params + [eff_size, offset]),
             )
             rows = cur.fetchall()
 
-    items = []
-    for r in rows:
-        codes = _parse_json_value(r.get("reason_codes"), [])
-        items.append({
-            "id": int(r["id"]),
-            "receipt_id": r["receipt_id"],
-            "owner_uid": r["owner_uid"],
-            "actor": r["actor"],
-            "action": r["action"],
-            "decision": r.get("decision"),
-            "decision_source": r.get("decision_source"),
-            "risk_score": r.get("risk_score"),
-            "amount": r.get("amount"),
-            "currency": r.get("currency"),
-            "merchant_name": r.get("merchant_name"),
-            "file_hash_sha256": r.get("file_hash_sha256"),
-            "reason_codes": codes if isinstance(codes, list) else [],
-            "created_at": _format_utc_z(r.get("created_at")),
-        })
-
     return {
-        "items": items,
+        "items": [_serialize_audit_row(r) for r in rows],
         "total": total,
         "page": eff_page,
         "page_size": eff_size,
     }
+
+
+def export_audit_logs(
+    owner_uid: str,
+    *,
+    action: str | None = None,
+    date_from: str | None = None,
+    date_to: str | None = None,
+    q: str | None = None,
+    receipt_id: str | None = None,
+    limit: int = 5000,
+) -> list[dict]:
+    """Return filtered audit log entries for CSV export (read-only, owner-scoped)."""
+    where_sql, params = _build_audit_where(
+        owner_uid,
+        action=action,
+        date_from=date_from,
+        date_to=date_to,
+        q=q,
+        receipt_id=receipt_id,
+    )
+    with get_connection() as connection:
+        with connection.cursor() as cur:
+            cur.execute(
+                f"""
+                SELECT id, receipt_id, owner_uid, actor, action, decision, decision_source,
+                       risk_score, amount, currency, merchant_name, file_hash_sha256,
+                       perceptual_hash, perceptual_hash_algo, reason_codes, created_at
+                FROM audit_log
+                WHERE {where_sql}
+                ORDER BY created_at DESC, id DESC
+                LIMIT %s
+                """,
+                tuple(params + [max(1, min(10000, int(limit)))]),
+            )
+            rows = cur.fetchall()
+    return [_serialize_audit_row(r) for r in rows]
+
+
+def find_purged_audit_history(
+    owner_uid: str,
+    *,
+    sha256: str | None = None,
+    visual_dhash: str | None = None,
+    exclude_receipt_id: str | None = None,
+) -> dict:
+    """
+    Inspect audit_log for permanently deleted / purged receipts matching sha256 or visual pHash
+    where the receipt no longer exists in receipts (active or Recently deleted).
+    """
+    exact_match: dict | None = None
+    phash_candidates: list[dict] = []
+    if not owner_uid or (not sha256 and not visual_dhash):
+        return {"exact": None, "visual_candidates": []}
+
+    with get_connection() as connection:
+        with connection.cursor() as cur:
+            if sha256:
+                cur.execute(
+                    """
+                    SELECT a.receipt_id, a.action, a.created_at, a.merchant_name
+                    FROM audit_log a
+                    LEFT JOIN receipts r ON r.receipt_id = a.receipt_id
+                    WHERE a.owner_uid = %s
+                      AND a.action IN ('PERMANENTLY_DELETED', 'PURGED')
+                      AND a.file_hash_sha256 = %s
+                      AND r.receipt_id IS NULL
+                      AND (%s::text IS NULL OR a.receipt_id <> %s::text)
+                    ORDER BY a.created_at DESC, a.id DESC
+                    LIMIT 1
+                    """,
+                    (owner_uid, sha256, exclude_receipt_id, exclude_receipt_id),
+                )
+                row = cur.fetchone()
+                if row:
+                    exact_match = {
+                        "receipt_id": row["receipt_id"],
+                        "action": row["action"],
+                        "deleted_at": _format_utc_z(row.get("created_at")),
+                        "merchant_name": row.get("merchant_name"),
+                    }
+
+            if visual_dhash:
+                cur.execute(
+                    """
+                    SELECT a.receipt_id, a.action, a.perceptual_hash, a.perceptual_hash_algo,
+                           a.created_at, a.merchant_name
+                    FROM audit_log a
+                    LEFT JOIN receipts r ON r.receipt_id = a.receipt_id
+                    WHERE a.owner_uid = %s
+                      AND a.action IN ('PERMANENTLY_DELETED', 'PURGED')
+                      AND a.perceptual_hash IS NOT NULL
+                      AND r.receipt_id IS NULL
+                      AND (%s::text IS NULL OR a.receipt_id <> %s::text)
+                    ORDER BY a.created_at DESC, a.id DESC
+                    LIMIT 200
+                    """,
+                    (owner_uid, exclude_receipt_id, exclude_receipt_id),
+                )
+                for crow in cur.fetchall():
+                    phash_candidates.append({
+                        "receipt_id": crow["receipt_id"],
+                        "action": crow["action"],
+                        "perceptual_hash": crow.get("perceptual_hash"),
+                        "perceptual_hash_algo": crow.get("perceptual_hash_algo"),
+                        "deleted_at": _format_utc_z(crow.get("created_at")),
+                        "merchant_name": crow.get("merchant_name"),
+                    })
+
+    return {"exact": exact_match, "visual_candidates": phash_candidates}
 
 
 def _normalize_receipt_date_info(
@@ -293,8 +617,7 @@ def _normalize_receipt_date_info(
 
 
 def create_receipt(upload_data: dict, user_id: str) -> None:
-    """Insert initial PROCESSING receipt record and append UPLOADED audit entry."""
-    created_at = datetime.now(timezone.utc)
+    """Insert initial PROCESSING receipt record using DB UTC NOW() and append UPLOADED audit entry."""
     with get_connection() as connection:
         with connection.transaction():
             with connection.cursor() as cur:
@@ -304,7 +627,7 @@ def create_receipt(upload_data: dict, user_id: str) -> None:
                         receipt_id, owner_uid, user_id, original_filename, stored_filename,
                         file_type, file_size, sha256, visual_dhash, status, created_at
                     )
-                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, NOW())
                     """,
                     (
                         upload_data["receipt_id"],
@@ -317,7 +640,6 @@ def create_receipt(upload_data: dict, user_id: str) -> None:
                         upload_data["sha256"],
                         upload_data.get("visual_dhash"),
                         "PROCESSING",
-                        created_at,
                     ),
                 )
             write_audit_entry(
@@ -327,17 +649,13 @@ def create_receipt(upload_data: dict, user_id: str) -> None:
                 actor=user_id,
                 action="UPLOADED",
                 file_hash_sha256=upload_data.get("sha256"),
+                perceptual_hash=upload_data.get("visual_dhash"),
+                perceptual_hash_algo=config.PHASH_ALGORITHM,
                 reason_codes=[],
             )
 
 
-def update_receipt_result(
-    receipt_id: str,
-    user_id: str,
-    result: dict,
-    status: str = "COMPLETED",
-):
-    """Save completed extraction/verification/decision state and write DECISION_AUTO audit entry."""
+def _extract_result_persistence_fields(result: dict) -> dict:
     receipt = result.get("receipt", result)
     merchant = receipt.get("merchant")
     receipt_number = receipt.get("invoice_number") or receipt.get("receipt_number")
@@ -365,26 +683,166 @@ def update_receipt_result(
     if total_minor_units is None:
         total_minor_units = to_minor_units(total, currency=currency)
 
-    result_json = json.dumps(result, default=str)
-    has_decision = "system_decision" in result
-    sys_dec = result.get("system_decision")
-    fin_dec = result.get("final_decision")
-    dec_src = result.get("decision_source")
     dec_reasons = result.get("decision_reasons")
-    dec_reasons_json = json.dumps(dec_reasons, default=str) if dec_reasons is not None else None
-    dec_by = result.get("decided_by")
-    dec_at = _parse_ts(result.get("decided_at"))
-    rules_ver = result.get("rules_version")
-    dup_of = result.get("duplicate_of")
-    dup_dec = result.get("duplicate_decision")
-    dup_stat = result.get("duplicate_status")
-    spot_chk = bool(result.get("spot_check"))
-    chk_at = _parse_ts(result.get("checked_at")) or datetime.now(timezone.utc)
+    return {
+        "merchant": merchant,
+        "receipt_number": receipt_number,
+        "receipt_date": receipt_date,
+        "currency": currency,
+        "currency_symbol": currency_symbol,
+        "currency_confidence": currency_confidence,
+        "currency_needs_review": currency_needs_review,
+        "detected_currency": detected_currency,
+        "detected_currency_symbol": detected_currency_symbol,
+        "total": total,
+        "total_minor_units": total_minor_units,
+        "has_decision": "system_decision" in result,
+        "sys_dec": result.get("system_decision"),
+        "fin_dec": result.get("final_decision"),
+        "dec_src": result.get("decision_source"),
+        "dec_reasons": dec_reasons,
+        "dec_reasons_json": json.dumps(dec_reasons, default=str) if dec_reasons is not None else None,
+        "dec_by": result.get("decided_by"),
+        "rules_ver": result.get("rules_version"),
+        "dup_of": result.get("duplicate_of"),
+        "dup_dec": result.get("duplicate_decision"),
+        "dup_stat": result.get("duplicate_status"),
+        "spot_chk": bool(result.get("spot_check")),
+    }
+
+
+def persist_completed_receipt(upload_data: dict, user_id: str, result: dict) -> dict:
+    """
+    Create and complete a receipt + write UPLOADED and DECISION_AUTO audit entries in ONE
+    Postgres transaction using DB NOW() as the authoritative clock. Returns the hydrated record.
+    """
+    fields = _extract_result_persistence_fields(result)
+    result_copy = {**result}
+    result_json_str = json.dumps(result_copy, default=str)
 
     with get_connection() as connection:
         with connection.transaction():
             with connection.cursor() as cur:
-                if has_decision:
+                cur.execute(
+                    """
+                    INSERT INTO receipts (
+                        receipt_id, owner_uid, user_id, original_filename, stored_filename,
+                        file_type, file_size, sha256, visual_dhash,
+                        merchant, receipt_number, receipt_date,
+                        currency, currency_symbol, currency_confidence,
+                        currency_needs_review, detected_currency, detected_currency_symbol,
+                        total, total_minor_units,
+                        system_decision, final_decision, decision_source,
+                        decision_reasons_json, decided_by, decided_at,
+                        rules_version, spot_check, checked_at,
+                        duplicate_of, duplicate_decision, duplicate_status,
+                        status, result_json, created_at
+                    )
+                    VALUES (
+                        %s, %s, %s, %s, %s,
+                        %s, %s, %s, %s,
+                        %s, %s, %s,
+                        %s, %s, %s,
+                        %s, %s, %s,
+                        %s, %s,
+                        %s, %s, %s,
+                        %s, %s, NOW(),
+                        %s, %s, NOW(),
+                        %s, %s, %s,
+                        'COMPLETED', %s::jsonb, NOW()
+                    )
+                    RETURNING *
+                    """,
+                    (
+                        upload_data["receipt_id"],
+                        user_id,
+                        user_id,
+                        upload_data["original_filename"],
+                        upload_data["stored_filename"],
+                        upload_data["file_type"],
+                        int(upload_data["file_size"]),
+                        upload_data["sha256"],
+                        upload_data.get("visual_dhash"),
+                        fields["merchant"],
+                        fields["receipt_number"],
+                        fields["receipt_date"],
+                        fields["currency"],
+                        fields["currency_symbol"],
+                        fields["currency_confidence"],
+                        fields["currency_needs_review"],
+                        fields["detected_currency"],
+                        fields["detected_currency_symbol"],
+                        fields["total"],
+                        fields["total_minor_units"],
+                        fields["sys_dec"],
+                        fields["fin_dec"],
+                        fields["dec_src"],
+                        fields["dec_reasons_json"],
+                        fields["dec_by"],
+                        fields["rules_ver"],
+                        fields["spot_chk"],
+                        fields["dup_of"],
+                        fields["dup_dec"],
+                        fields["dup_stat"],
+                        result_json_str,
+                    ),
+                )
+                row = cur.fetchone()
+
+            write_audit_entry(
+                connection,
+                receipt_id=upload_data["receipt_id"],
+                owner_uid=user_id,
+                actor=user_id,
+                action="UPLOADED",
+                file_hash_sha256=upload_data.get("sha256"),
+                perceptual_hash=upload_data.get("visual_dhash"),
+                perceptual_hash_algo=config.PHASH_ALGORITHM,
+                reason_codes=[],
+            )
+            if fields["has_decision"]:
+                risk_score = (result_copy.get("risk") or {}).get("score")
+                reason_codes = _extract_reason_codes(
+                    fields["dec_reasons"],
+                    (result_copy.get("risk") or {}).get("breakdown"),
+                )
+                write_audit_entry(
+                    connection,
+                    receipt_id=upload_data["receipt_id"],
+                    owner_uid=user_id,
+                    actor="system",
+                    action="DECISION_AUTO",
+                    decision=fields["fin_dec"] or fields["sys_dec"],
+                    decision_source="AUTO",
+                    risk_score=risk_score,
+                    amount=fields["total"],
+                    currency=fields["currency"],
+                    merchant_name=fields["merchant"],
+                    file_hash_sha256=upload_data.get("sha256"),
+                    perceptual_hash=upload_data.get("visual_dhash"),
+                    perceptual_hash_algo=config.PHASH_ALGORITHM,
+                    reason_codes=reason_codes,
+                )
+
+        return _row_to_record(row, connection)
+
+
+def update_receipt_result(
+    receipt_id: str,
+    user_id: str,
+    result: dict,
+    status: str = "COMPLETED",
+):
+    """Save completed extraction/verification/decision state and write DECISION_AUTO audit entry."""
+    fields = _extract_result_persistence_fields(result)
+    result_json = json.dumps(result, default=str)
+    explicit_chk = _parse_ts(result.get("checked_at"))
+    explicit_dec = _parse_ts(result.get("decided_at"))
+
+    with get_connection() as connection:
+        with connection.transaction():
+            with connection.cursor() as cur:
+                if fields["has_decision"]:
                     cur.execute(
                         """
                         UPDATE receipts
@@ -393,39 +851,41 @@ def update_receipt_result(
                             currency_needs_review = %s, detected_currency = %s,
                             detected_currency_symbol = %s, total = %s, total_minor_units = %s,
                             system_decision = %s, final_decision = %s, decision_source = %s,
-                            decision_reasons_json = %s, decided_by = %s, decided_at = %s,
-                            rules_version = %s, spot_check = %s, checked_at = %s,
+                            decision_reasons_json = %s, decided_by = %s,
+                            decided_at = COALESCE(%s, NOW()),
+                            rules_version = %s, spot_check = %s,
+                            checked_at = COALESCE(checked_at, %s, NOW()),
                             duplicate_of = COALESCE(duplicate_of, %s),
                             duplicate_decision = COALESCE(duplicate_decision, %s),
                             duplicate_status = COALESCE(duplicate_status, %s),
                             status = %s, result_json = %s::jsonb
                         WHERE receipt_id = %s AND COALESCE(owner_uid, user_id) = %s
-                        RETURNING sha256
+                        RETURNING sha256, visual_dhash
                         """,
                         (
-                            merchant,
-                            receipt_number,
-                            receipt_date,
-                            currency,
-                            currency_symbol,
-                            currency_confidence,
-                            currency_needs_review,
-                            detected_currency,
-                            detected_currency_symbol,
-                            total,
-                            total_minor_units,
-                            sys_dec,
-                            fin_dec,
-                            dec_src,
-                            dec_reasons_json,
-                            dec_by,
-                            dec_at,
-                            rules_ver,
-                            spot_chk,
-                            chk_at,
-                            dup_of,
-                            dup_dec,
-                            dup_stat,
+                            fields["merchant"],
+                            fields["receipt_number"],
+                            fields["receipt_date"],
+                            fields["currency"],
+                            fields["currency_symbol"],
+                            fields["currency_confidence"],
+                            fields["currency_needs_review"],
+                            fields["detected_currency"],
+                            fields["detected_currency_symbol"],
+                            fields["total"],
+                            fields["total_minor_units"],
+                            fields["sys_dec"],
+                            fields["fin_dec"],
+                            fields["dec_src"],
+                            fields["dec_reasons_json"],
+                            fields["dec_by"],
+                            explicit_dec,
+                            fields["rules_ver"],
+                            fields["spot_chk"],
+                            explicit_chk,
+                            fields["dup_of"],
+                            fields["dup_dec"],
+                            fields["dup_stat"],
                             status,
                             result_json,
                             receipt_id,
@@ -433,10 +893,10 @@ def update_receipt_result(
                         ),
                     )
                     updated_meta = cur.fetchone()
-                    if has_decision and status == "COMPLETED":
+                    if status == "COMPLETED":
                         risk_score = (result.get("risk") or {}).get("score")
                         reason_codes = _extract_reason_codes(
-                            dec_reasons,
+                            fields["dec_reasons"],
                             (result.get("risk") or {}).get("breakdown"),
                         )
                         write_audit_entry(
@@ -445,13 +905,15 @@ def update_receipt_result(
                             owner_uid=user_id,
                             actor="system",
                             action="DECISION_AUTO",
-                            decision=fin_dec or sys_dec,
+                            decision=fields["fin_dec"] or fields["sys_dec"],
                             decision_source="AUTO",
                             risk_score=risk_score,
-                            amount=total,
-                            currency=currency,
-                            merchant_name=merchant,
+                            amount=fields["total"],
+                            currency=fields["currency"],
+                            merchant_name=fields["merchant"],
                             file_hash_sha256=(updated_meta or {}).get("sha256"),
+                            perceptual_hash=(updated_meta or {}).get("visual_dhash"),
+                            perceptual_hash_algo=config.PHASH_ALGORITHM,
                             reason_codes=reason_codes,
                         )
                 else:
@@ -462,22 +924,23 @@ def update_receipt_result(
                             currency = %s, currency_symbol = %s, currency_confidence = %s,
                             currency_needs_review = %s, detected_currency = %s,
                             detected_currency_symbol = %s, total = %s, total_minor_units = %s,
-                            checked_at = %s, status = %s, result_json = %s::jsonb
+                            checked_at = COALESCE(checked_at, %s, NOW()),
+                            status = %s, result_json = %s::jsonb
                         WHERE receipt_id = %s AND COALESCE(owner_uid, user_id) = %s
                         """,
                         (
-                            merchant,
-                            receipt_number,
-                            receipt_date,
-                            currency,
-                            currency_symbol,
-                            currency_confidence,
-                            currency_needs_review,
-                            detected_currency,
-                            detected_currency_symbol,
-                            total,
-                            total_minor_units,
-                            chk_at,
+                            fields["merchant"],
+                            fields["receipt_number"],
+                            fields["receipt_date"],
+                            fields["currency"],
+                            fields["currency_symbol"],
+                            fields["currency_confidence"],
+                            fields["currency_needs_review"],
+                            fields["detected_currency"],
+                            fields["detected_currency_symbol"],
+                            fields["total"],
+                            fields["total_minor_units"],
+                            explicit_chk,
                             status,
                             result_json,
                             receipt_id,
@@ -518,24 +981,7 @@ def get_dismissed_match_ids(
             return {row["matched_receipt_id"] for row in cur.fetchall()}
 
 
-def _fetch_match_summary(
-    connection,
-    matched_id: str,
-    user_id: str,
-) -> tuple[dict, str | None, bool]:
-    with connection.cursor() as cur:
-        cur.execute(
-            """
-            SELECT receipt_id, merchant, receipt_number, receipt_date, currency,
-                   currency_symbol, total, created_at, deleted_at, purge_after,
-                   file_missing, result_json
-            FROM receipts
-            WHERE receipt_id = %s AND COALESCE(owner_uid, user_id) = %s
-            """,
-            (matched_id, user_id),
-        )
-        row = cur.fetchone()
-
+def _format_match_summary_from_row(row: dict | None, matched_id: str) -> tuple[dict, str | None, bool]:
     if row is None:
         return (
             {
@@ -590,6 +1036,31 @@ def _fetch_match_summary(
     )
 
 
+def _fetch_match_summary(
+    connection,
+    matched_id: str,
+    user_id: str,
+    rows_by_id: dict[str, dict] | None = None,
+) -> tuple[dict, str | None, bool]:
+    if rows_by_id is not None and matched_id in rows_by_id:
+        return _format_match_summary_from_row(rows_by_id[matched_id], matched_id)
+
+    with connection.cursor() as cur:
+        cur.execute(
+            """
+            SELECT receipt_id, merchant, receipt_number, receipt_date, currency,
+                   currency_symbol, total, created_at, deleted_at, purge_after,
+                   file_missing, result_json
+            FROM receipts
+            WHERE receipt_id = %s AND COALESCE(owner_uid, user_id) = %s
+            """,
+            (matched_id, user_id),
+        )
+        row = cur.fetchone()
+
+    return _format_match_summary_from_row(row, matched_id)
+
+
 def _normalize_similarity(raw_similarity, match_type: str) -> float:
     if raw_similarity is not None:
         try:
@@ -608,13 +1079,19 @@ def _build_duplicate_contract(
     result: dict,
     record: dict,
     connection,
+    *,
+    dismissed_by_receipt: dict[str, set[str]] | None = None,
+    rows_by_id: dict[str, dict] | None = None,
 ) -> dict:
     user_id = record.get("owner_uid") or record.get("user_id")
     receipt_id = record.get("receipt_id")
     decision = record.get("duplicate_decision")
     original_id = record.get("duplicate_of")
     ver_dup = (result.get("verification") or {}).get("duplicate") or {}
-    dismissed_ids = get_dismissed_match_ids(receipt_id, user_id, connection=connection)
+    if dismissed_by_receipt is not None:
+        dismissed_ids = dismissed_by_receipt.get(receipt_id, set())
+    else:
+        dismissed_ids = get_dismissed_match_ids(receipt_id, user_id, connection=connection)
 
     raw_candidates: list[dict] = []
 
@@ -628,6 +1105,9 @@ def _build_duplicate_contract(
             if not isinstance(entry, dict):
                 continue
             if entry.get("status") not in {"MATCH", "POTENTIAL_MATCH"}:
+                continue
+            if entry.get("permanently_deleted"):
+                # Purged/permanently deleted matches are history-only signals (not live/trashed duplicates).
                 continue
             matched_id = entry.get("matched_receipt_id")
             if not matched_id or matched_id in dismissed_ids:
@@ -654,7 +1134,9 @@ def _build_duplicate_contract(
         if (m_id, m_type) in seen_pairs:
             continue
         seen_pairs.add((m_id, m_type))
-        summary, created_at, is_deleted = _fetch_match_summary(connection, m_id, user_id)
+        summary, created_at, is_deleted = _fetch_match_summary(
+            connection, m_id, user_id, rows_by_id=rows_by_id
+        )
         matches.append({
             "matched_receipt_id": m_id,
             "matched_receipt_deleted": is_deleted,
@@ -690,6 +1172,9 @@ def _hydrate_receipt_record(
     result: dict,
     record: dict,
     connection,
+    *,
+    dismissed_by_receipt: dict[str, set[str]] | None = None,
+    rows_by_id: dict[str, dict] | None = None,
 ) -> dict:
     hydrated = {**result}
     rec = dict(hydrated.get("receipt") or {})
@@ -722,7 +1207,13 @@ def _hydrate_receipt_record(
         rec["currency_confirmed_by"] = record.get("currency_confirmed_by")
         rec["currency_confirmed_at"] = _format_utc_z(record.get("currency_confirmed_at"))
 
-    rec["duplicate"] = _build_duplicate_contract(hydrated, record, connection)
+    rec["duplicate"] = _build_duplicate_contract(
+        hydrated,
+        record,
+        connection,
+        dismissed_by_receipt=dismissed_by_receipt,
+        rows_by_id=rows_by_id,
+    )
     hydrated["receipt"] = rec
 
     parsed_reasons = _parse_json_value(record.get("decision_reasons_json"), None)
@@ -807,7 +1298,7 @@ def _hydrate_receipt_record(
     )
     reviewed_at_utc = _format_utc_z(record.get("reviewed_at"))
     reviewed_by_val = record.get("reviewed_by")
-    if decision_source == "user" and reviewed_at_utc is None:
+    if record.get("review_status") in {"approved", "rejected"} and reviewed_at_utc is None:
         reviewed_at_utc = _format_utc_z(decided_at)
         reviewed_by_val = reviewed_by_val or decided_by
 
@@ -999,7 +1490,7 @@ def update_receipt_duplicate_decision(
                         decision_reasons_json = COALESCE(%s, decision_reasons_json),
                         result_json = %s::jsonb
                     WHERE receipt_id = %s AND COALESCE(owner_uid, user_id) = %s AND deleted_at IS NULL
-                    RETURNING total, currency, merchant, sha256, final_decision
+                    RETURNING total, currency, merchant, sha256, visual_dhash, final_decision
                     """,
                     (
                         duplicate_status,
@@ -1036,6 +1527,8 @@ def update_receipt_duplicate_decision(
                 currency=row_meta.get("currency"),
                 merchant_name=row_meta.get("merchant"),
                 file_hash_sha256=row_meta.get("sha256"),
+                perceptual_hash=row_meta.get("visual_dhash"),
+                perceptual_hash_algo=config.PHASH_ALGORITHM,
                 reason_codes=_extract_reason_codes(decision_reasons),
             )
     return get_receipt(receipt_id, user_id)
@@ -1090,7 +1583,7 @@ def clear_receipt_duplicate_decision(
                         decision_reasons_json = COALESCE(%s, decision_reasons_json),
                         result_json = %s::jsonb
                     WHERE receipt_id = %s AND COALESCE(owner_uid, user_id) = %s AND deleted_at IS NULL
-                    RETURNING total, currency, merchant, sha256, final_decision, decision_source
+                    RETURNING total, currency, merchant, sha256, visual_dhash, final_decision, decision_source
                     """,
                     (
                         restored_status,
@@ -1121,6 +1614,8 @@ def clear_receipt_duplicate_decision(
                 currency=row_meta.get("currency"),
                 merchant_name=row_meta.get("merchant"),
                 file_hash_sha256=row_meta.get("sha256"),
+                perceptual_hash=row_meta.get("visual_dhash"),
+                perceptual_hash_algo=config.PHASH_ALGORITHM,
                 reason_codes=_extract_reason_codes(restored_decision_reasons),
             )
     return get_receipt(receipt_id, user_id)
@@ -1132,15 +1627,14 @@ def update_receipt_manual_decision(
     *,
     final_decision: str,
     decided_by: str,
-    decided_at: str,
+    decided_at: str | None = None,
     note: str | None,
     snapshot: dict,
     spot_check: bool | None = None,
     clear_duplicate_link: bool = False,
 ):
-    """Persist a human decision/reopen while preserving system_decision and writing audit_log."""
+    """Persist a human decision/reopen using DB NOW() while preserving system_decision and writing audit_log."""
     snapshot_json = json.dumps(snapshot, default=str)
-    decided_dt = _parse_ts(decided_at) or datetime.now(timezone.utc)
     review_status = (
         "approved"
         if final_decision == "passed"
@@ -1163,11 +1657,10 @@ def update_receipt_manual_decision(
                     final_decision,
                     "user",
                     decided_by,
-                    decided_dt,
                     note,
                     review_status,
                     decided_by if review_status else None,
-                    decided_dt if review_status else None,
+                    review_status,
                     note,
                     snapshot_json,
                 ]
@@ -1180,17 +1673,17 @@ def update_receipt_manual_decision(
                     SET final_decision = %s,
                         decision_source = %s,
                         decided_by = %s,
-                        decided_at = %s,
+                        decided_at = NOW(),
                         decision_note = %s,
                         review_status = %s,
                         reviewed_by = %s,
-                        reviewed_at = %s,
+                        reviewed_at = CASE WHEN %s::text IS NOT NULL THEN NOW() ELSE NULL END,
                         review_note = %s,
                         decision_snapshot_json = COALESCE(decision_snapshot_json, %s)
                         {spot_sql}
                         {dup_sql}
                     WHERE receipt_id = %s AND COALESCE(owner_uid, user_id) = %s AND deleted_at IS NULL
-                    RETURNING total, currency, merchant, sha256, decision_reasons_json, result_json
+                    RETURNING total, currency, merchant, sha256, visual_dhash, decision_reasons_json, result_json
                     """,
                     tuple(params),
                 )
@@ -1210,6 +1703,8 @@ def update_receipt_manual_decision(
                 currency=row_meta.get("currency"),
                 merchant_name=row_meta.get("merchant"),
                 file_hash_sha256=row_meta.get("sha256"),
+                perceptual_hash=row_meta.get("visual_dhash"),
+                perceptual_hash_algo=config.PHASH_ALGORITHM,
                 reason_codes=_extract_reason_codes(reasons_obj),
             )
     return get_receipt(receipt_id, user_id)
@@ -1223,7 +1718,7 @@ def undo_receipt_manual_decision(receipt_id: str, user_id: str):
                 cur.execute(
                     """
                     SELECT system_decision, decided_at, created_at, decision_snapshot_json,
-                           total, currency, merchant, sha256, decision_reasons_json, result_json
+                           total, currency, merchant, sha256, visual_dhash, decision_reasons_json, result_json
                     FROM receipts
                     WHERE receipt_id = %s AND COALESCE(owner_uid, user_id) = %s AND deleted_at IS NULL
                     """,
@@ -1322,6 +1817,8 @@ def undo_receipt_manual_decision(receipt_id: str, user_id: str):
                 currency=row.get("currency"),
                 merchant_name=row.get("merchant"),
                 file_hash_sha256=row.get("sha256"),
+                perceptual_hash=row.get("visual_dhash"),
+                perceptual_hash_algo=config.PHASH_ALGORITHM,
                 reason_codes=_extract_reason_codes(reasons_obj),
             )
     return get_receipt(receipt_id, user_id)
@@ -1363,7 +1860,7 @@ def update_receipt_currency_and_result(
                         decision_reasons_json = %s,
                         result_json = %s::jsonb
                     WHERE receipt_id = %s AND COALESCE(owner_uid, user_id) = %s AND deleted_at IS NULL
-                    RETURNING total, merchant, sha256
+                    RETURNING total, merchant, sha256, visual_dhash
                     """,
                     (
                         currency,
@@ -1394,6 +1891,8 @@ def update_receipt_currency_and_result(
                 currency=currency,
                 merchant_name=row_meta.get("merchant"),
                 file_hash_sha256=row_meta.get("sha256"),
+                perceptual_hash=row_meta.get("visual_dhash"),
+                perceptual_hash_algo=config.PHASH_ALGORITHM,
                 reason_codes=_extract_reason_codes(decision_reasons),
             )
     return get_receipt(receipt_id, user_id)
@@ -1754,12 +2253,24 @@ def _sort_receipt_items(items: list[dict], sort: str = "checked_at") -> list[dic
     return sorted(items, key=lambda it: it.get("checked_at") or it.get("created_at") or "", reverse=True)
 
 
-def _row_to_worklist_item(record_row: dict, connection) -> dict:
+def _row_to_worklist_item(
+    record_row: dict,
+    connection,
+    *,
+    dismissed_by_receipt: dict[str, set[str]] | None = None,
+    rows_by_id: dict[str, dict] | None = None,
+) -> dict:
     record = dict(record_row)
     result_json = record.pop("result_json", None)
     parsed = _parse_json_value(result_json, {})
     record["owner_uid"] = record.get("owner_uid") or record.get("user_id")
-    hydrated = _hydrate_receipt_record(parsed, record, connection)
+    hydrated = _hydrate_receipt_record(
+        parsed,
+        record,
+        connection,
+        dismissed_by_receipt=dismissed_by_receipt,
+        rows_by_id=rows_by_id,
+    )
     rec_block = hydrated.get("receipt") or {}
     dup_block = rec_block.get("duplicate") or {}
 
@@ -1826,26 +2337,57 @@ def query_receipts(
                 """
                 SELECT *
                 FROM receipts
-                WHERE COALESCE(owner_uid, user_id) = %s AND deleted_at IS NULL
+                WHERE COALESCE(owner_uid, user_id) = %s
                 ORDER BY created_at DESC
                 """,
                 (user_id,),
             )
-            active_rows = cur.fetchall()
+            all_rows = cur.fetchall()
 
             cur.execute(
                 """
-                SELECT *
-                FROM receipts
-                WHERE COALESCE(owner_uid, user_id) = %s AND deleted_at IS NOT NULL
-                ORDER BY deleted_at DESC
+                SELECT receipt_id, matched_receipt_id
+                FROM duplicate_dismissals
+                WHERE COALESCE(owner_uid, user_id) = %s
                 """,
                 (user_id,),
             )
-            deleted_rows = cur.fetchall()
+            dismissed_by_receipt: dict[str, set[str]] = {}
+            for drow in cur.fetchall():
+                dismissed_by_receipt.setdefault(drow["receipt_id"], set()).add(
+                    drow["matched_receipt_id"]
+                )
 
-        active_items = [_row_to_worklist_item(r, connection) for r in active_rows]
-        deleted_items = [_row_to_worklist_item(r, connection) for r in deleted_rows] if is_deleted_tab else []
+        rows_by_id = {r["receipt_id"]: r for r in all_rows}
+        active_rows = [r for r in all_rows if r.get("deleted_at") is None]
+        deleted_rows = sorted(
+            (r for r in all_rows if r.get("deleted_at") is not None),
+            key=lambda r: r.get("deleted_at") or datetime.min.replace(tzinfo=timezone.utc),
+            reverse=True,
+        )
+
+        active_items = [
+            _row_to_worklist_item(
+                r,
+                connection,
+                dismissed_by_receipt=dismissed_by_receipt,
+                rows_by_id=rows_by_id,
+            )
+            for r in active_rows
+        ]
+        deleted_items = (
+            [
+                _row_to_worklist_item(
+                    r,
+                    connection,
+                    dismissed_by_receipt=dismissed_by_receipt,
+                    rows_by_id=rows_by_id,
+                )
+                for r in deleted_rows
+            ]
+            if is_deleted_tab
+            else []
+        )
 
     filter_kwargs = dict(
         q=q,
@@ -1997,7 +2539,15 @@ def _compute_period_stats(items: list[dict]) -> dict:
 
         chk_dt = _parse_filter_bound(it.get("checked_at") or it.get("created_at"))
         rev_dt = _parse_filter_bound(it.get("reviewed_at"))
-        if isinstance(chk_dt, datetime) and isinstance(rev_dt, datetime):
+        is_human_reviewed = (
+            it.get("review_status") in {"approved", "rejected"}
+            or dec_source == "user"
+        )
+        if (
+            is_human_reviewed
+            and isinstance(chk_dt, datetime)
+            and isinstance(rev_dt, datetime)
+        ):
             diff_sec = (rev_dt - chk_dt).total_seconds()
             if diff_sec >= 0:
                 review_durations.append(diff_sec)
@@ -2073,6 +2623,23 @@ def _compute_period_stats(items: list[dict]) -> dict:
     }
 
 
+def _in_checked_range(
+    item: dict,
+    from_dt: datetime | None,
+    to_dt: datetime | None,
+) -> bool:
+    if from_dt is None and to_dt is None:
+        return True
+    chk_dt = _parse_filter_bound(item.get("checked_at") or item.get("created_at"))
+    if not isinstance(chk_dt, datetime):
+        return False
+    if from_dt is not None and chk_dt < from_dt:
+        return False
+    if to_dt is not None and chk_dt > to_dt:
+        return False
+    return True
+
+
 def get_period_stats(
     user_id: str,
     *,
@@ -2080,19 +2647,18 @@ def get_period_stats(
     date_to: str | None = None,
     compare: bool = False,
 ) -> dict:
-    current_items = query_receipts(
-        user_id,
-        checked_from=date_from,
-        checked_to=date_to,
-    )["items"]
+    from_dt = _parse_filter_bound(date_from, is_end=False)
+    to_dt = _parse_filter_bound(date_to, is_end=True)
+
+    # Fetch all active receipts once so compare=True avoids a second full Postgres round-trip.
+    all_active = query_receipts(user_id)["items"]
+    current_items = [it for it in all_active if _in_checked_range(it, from_dt, to_dt)]
     stats = _compute_period_stats(current_items)
 
     previous_period = None
     period_meta = {"from": date_from, "to": date_to, "prev_from": None, "prev_to": None}
 
     if compare and date_from and date_to:
-        from_dt = _parse_filter_bound(date_from, is_end=False)
-        to_dt = _parse_filter_bound(date_to, is_end=True)
         if isinstance(from_dt, datetime) and isinstance(to_dt, datetime) and to_dt >= from_dt:
             span = to_dt - from_dt
             prev_to_dt = from_dt - timedelta(microseconds=1)
@@ -2101,11 +2667,9 @@ def get_period_stats(
             prev_to_iso = prev_to_dt.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
             period_meta["prev_from"] = prev_from_iso[:10]
             period_meta["prev_to"] = prev_to_iso[:10]
-            prev_items = query_receipts(
-                user_id,
-                checked_from=prev_from_iso,
-                checked_to=prev_to_iso,
-            )["items"]
+            prev_items = [
+                it for it in all_active if _in_checked_range(it, prev_from_dt, prev_to_dt)
+            ]
             previous_period = _compute_period_stats(prev_items)
 
     return {
@@ -2292,8 +2856,6 @@ def soft_delete_receipt(
 ) -> dict | None:
     """Move an active owned receipt into trash (30-day recoverable delete) and append DELETED audit entry."""
     days = max(1, int(retention_days if retention_days is not None else config.TRASH_RETENTION_DAYS))
-    now_dt = datetime.now(timezone.utc)
-    purge_dt = now_dt + timedelta(days=days)
 
     with get_connection() as connection:
         with connection.transaction():
@@ -2301,14 +2863,15 @@ def soft_delete_receipt(
                 cur.execute(
                     """
                     UPDATE receipts
-                    SET deleted_at = %s,
+                    SET deleted_at = NOW(),
                         deleted_by = %s,
-                        purge_after = %s
+                        purge_after = NOW() + (%s || ' days')::interval
                     WHERE receipt_id = %s AND COALESCE(owner_uid, user_id) = %s AND deleted_at IS NULL
-                    RETURNING receipt_id, owner_uid, total, currency, merchant, sha256,
-                              final_decision, decision_source, decision_reasons_json, result_json
+                    RETURNING receipt_id, owner_uid, total, currency, merchant, sha256, visual_dhash,
+                              final_decision, decision_source, decision_reasons_json, result_json,
+                              deleted_at, purge_after
                     """,
-                    (now_dt, user_id, purge_dt, receipt_id, user_id),
+                    (user_id, str(days), receipt_id, user_id),
                 )
                 row = cur.fetchone()
                 if row is None:
@@ -2329,19 +2892,21 @@ def soft_delete_receipt(
                 currency=row.get("currency"),
                 merchant_name=row.get("merchant"),
                 file_hash_sha256=row.get("sha256"),
+                perceptual_hash=row.get("visual_dhash"),
+                perceptual_hash_algo=config.PHASH_ALGORITHM,
                 reason_codes=_extract_reason_codes(reasons_obj),
             )
 
     return {
         "deleted": True,
         "receipt_id": receipt_id,
-        "deleted_at": _format_utc_z(now_dt),
-        "purge_after": _format_utc_z(purge_dt),
+        "deleted_at": _format_utc_z(row.get("deleted_at")),
+        "purge_after": _format_utc_z(row.get("purge_after")),
     }
 
 
 def restore_receipt(receipt_id: str, user_id: str) -> dict | None:
-    """Restore a trashed owned receipt back to active state and append RESTORED audit entry."""
+    """Restore a trashed owned receipt back to active state without altering reviewed_at, and append RESTORED audit entry."""
     with get_connection() as connection:
         with connection.transaction():
             with connection.cursor() as cur:
@@ -2352,7 +2917,7 @@ def restore_receipt(receipt_id: str, user_id: str) -> dict | None:
                         deleted_by = NULL,
                         purge_after = NULL
                     WHERE receipt_id = %s AND COALESCE(owner_uid, user_id) = %s AND deleted_at IS NOT NULL
-                    RETURNING receipt_id, owner_uid, total, currency, merchant, sha256,
+                    RETURNING receipt_id, owner_uid, total, currency, merchant, sha256, visual_dhash,
                               final_decision, decision_source, decision_reasons_json, result_json
                     """,
                     (receipt_id, user_id),
@@ -2376,6 +2941,8 @@ def restore_receipt(receipt_id: str, user_id: str) -> dict | None:
                 currency=row.get("currency"),
                 merchant_name=row.get("merchant"),
                 file_hash_sha256=row.get("sha256"),
+                perceptual_hash=row.get("visual_dhash"),
+                perceptual_hash_algo=config.PHASH_ALGORITHM,
                 reason_codes=_extract_reason_codes(reasons_obj),
             )
     return get_receipt(receipt_id, user_id)
@@ -2437,6 +3004,8 @@ def _hard_delete_row_and_audit(
             currency=row.get("currency"),
             merchant_name=row.get("merchant"),
             file_hash_sha256=row.get("sha256"),
+            perceptual_hash=row.get("visual_dhash"),
+            perceptual_hash_algo=config.PHASH_ALGORITHM,
             reason_codes=_extract_reason_codes(reasons_obj),
         )
     return True

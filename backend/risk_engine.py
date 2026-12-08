@@ -1,5 +1,20 @@
 
+from datetime import datetime, timezone
+
 from backend import config
+
+
+def format_deleted_timestamp_label(raw_ts: str | None) -> str:
+    """Format an ISO timestamp cleanly as 'YYYY-MM-DD HH:MM UTC' for soft-flag messages."""
+    if not raw_ts:
+        return "an earlier date"
+    try:
+        dt = datetime.fromisoformat(str(raw_ts).strip().replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+    except ValueError:
+        return str(raw_ts).strip()
 
 
 def calculate_risk(
@@ -41,6 +56,15 @@ def calculate_risk(
     exact = duplicates.get("exact_file", {})
     if exact.get("status") == "MATCH":
         _add("exact_duplicate", pts["exact_duplicate"], "An identical receipt file was previously uploaded.")
+    else:
+        exact_history = duplicates.get("exact_file_history") or {}
+        if exact_history.get("status") == "MATCH":
+            when_label = format_deleted_timestamp_label(exact_history.get("deleted_at"))
+            _add(
+                "previously_uploaded_deleted",
+                pts.get("previously_uploaded_deleted", 15),
+                f"This exact file was uploaded before and permanently deleted on {when_label}.",
+            )
 
     transaction = duplicates.get("transaction", {})
     if transaction.get("status") == "MATCH":

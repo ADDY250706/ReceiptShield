@@ -9,6 +9,7 @@ import {
   Menu,
   Plus,
   Settings,
+  Trash2,
   Upload,
   X,
 } from 'lucide-react';
@@ -36,6 +37,7 @@ export default function AppShell({
   const isReceipts = location.pathname.startsWith('/receipts');
   const isFlagged = location.pathname === '/flagged';
   const isReports = location.pathname === '/reports';
+  const isDeleted = location.pathname === '/deleted';
   const isSettings = location.pathname === '/settings';
 
   const navItems = [
@@ -44,6 +46,7 @@ export default function AppShell({
     { to: '/receipts', label: 'Receipts', icon: FileText, active: isReceipts },
     { to: '/flagged', label: 'Flagged', icon: Flag, active: isFlagged },
     { to: '/reports', label: 'Reports', icon: BarChart3, active: isReports },
+    { to: '/deleted', label: 'Recently deleted', icon: Trash2, active: isDeleted },
     { to: '/settings', label: 'Settings', icon: Settings, active: isSettings },
   ];
 

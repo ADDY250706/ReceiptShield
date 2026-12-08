@@ -140,6 +140,8 @@ export function normalizeDuplicateInfo(item, receiptsById = null) {
       shortOriginalId: null,
       note: null,
       matches: [],
+      exactFileHistory: null,
+      visualDeletedNote: false,
       isUnresolved: false,
       isConfirmedDuplicate: false,
       isNotDuplicate: false,
@@ -157,6 +159,18 @@ export function normalizeDuplicateInfo(item, receiptsById = null) {
     item.verification?.duplicate && typeof item.verification.duplicate === 'object'
       ? item.verification.duplicate
       : null;
+
+  const exactFileHistory =
+    legacyDup?.exact_file_history?.status === 'MATCH'
+      ? legacyDup.exact_file_history
+      : dupContract?.exact_file_history?.status === 'MATCH'
+      ? dupContract.exact_file_history
+      : null;
+  const visualDeletedNote = Boolean(
+    legacyDup?.visual_similarity?.permanently_deleted &&
+      (legacyDup?.visual_similarity?.status === 'MATCH' ||
+        legacyDup?.visual_similarity?.status === 'POTENTIAL_MATCH')
+  );
 
   const matches = [];
   if (Array.isArray(dupContract?.matches)) {
@@ -240,6 +254,8 @@ export function normalizeDuplicateInfo(item, receiptsById = null) {
     note: dupContract?.note || null,
     decidedAt: dupContract?.decided_at || null,
     matches,
+    exactFileHistory,
+    visualDeletedNote,
     isUnresolved,
     isConfirmedDuplicate,
     isNotDuplicate,
