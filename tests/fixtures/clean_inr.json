@@ -1,0 +1,36 @@
+{
+  "merchant_name": "Chai Point India",
+  "receipt_number": "CP-2026-101",
+  "date": "2026-12-01",
+  "currency": "INR",
+  "currency_symbol": "₹",
+  "currency_confidence": 0.97,
+  "raw_text": "CHAI POINT INDIA\nGSTIN 29AABCC1234D1Z2\nInv: CP-2026-101\nDate: 2026-12-01\nMasala Chai ₹200.00\nPoha Bowl ₹300.00\nSubtotal ₹500.00\nGST 5% ₹25.00\nTotal ₹525.00",
+  "subtotal": 500.0,
+  "tax": 25.0,
+  "discount": 0.0,
+  "additional_charges": 0.0,
+  "round_off": 0.0,
+  "total": 525.0,
+  "items": [
+    {"name": "Masala Chai", "quantity": 2, "unit_price": 100.0, "amount": 200.0},
+    {"name": "Poha Bowl", "quantity": 2, "unit_price": 150.0, "amount": 300.0}
+  ],
+  "confidence": {
+    "merchant_name": 0.98,
+    "receipt_number": 0.96,
+    "date": 0.98,
+    "currency": 0.97,
+    "subtotal": 0.98,
+    "tax": 0.96,
+    "total": 0.99
+  },
+  "tampering_analysis": {
+    "status": "NO_VISUAL_ANOMALY_DETECTED",
+    "composite_anomaly_score": 0.04,
+    "indicators": {},
+    "suspicious_regions": [],
+    "analyzed_width": 800,
+    "analyzed_height": 1100
+  }
+}
