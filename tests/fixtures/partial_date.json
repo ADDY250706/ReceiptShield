@@ -1,0 +1,32 @@
+{
+  "merchant_name": "Corner Bookshop",
+  "receipt_number": "CB-702",
+  "date": "02/17",
+  "currency": "USD",
+  "currency_symbol": "$",
+  "currency_confidence": 0.95,
+  "raw_text": "CORNER BOOKSHOP\n18 Pine St, Portland OR 97204\nDate: 02/17\nNotebook $20.00\nTotal $20.00",
+  "subtotal": 20.0,
+  "tax": 0.0,
+  "total": 20.0,
+  "items": [
+    {"name": "Notebook", "quantity": 1, "unit_price": 20.0, "amount": 20.0}
+  ],
+  "confidence": {
+    "merchant_name": 0.96,
+    "receipt_number": 0.92,
+    "date": 0.65,
+    "currency": 0.95,
+    "subtotal": 0.96,
+    "tax": 0.95,
+    "total": 0.97
+  },
+  "tampering_analysis": {
+    "status": "NO_VISUAL_ANOMALY_DETECTED",
+    "composite_anomaly_score": 0.05,
+    "indicators": {},
+    "suspicious_regions": [],
+    "analyzed_width": 600,
+    "analyzed_height": 800
+  }
+}

@@ -1,0 +1,36 @@
+{
+  "merchant_name": "Bay Bean Roasters",
+  "receipt_number": "BBR-8842",
+  "date": "2026-12-02",
+  "currency": "USD",
+  "currency_symbol": "$",
+  "currency_confidence": 0.96,
+  "raw_text": "BAY BEAN ROASTERS\n410 Market St\nSan Francisco, CA 94105\nInv: BBR-8842\nDate: 2026-12-02\nCold Brew $15.00\nAvocado Toast $25.00\nSubtotal $40.00\nCA Sales Tax $3.40\nTotal $43.40",
+  "subtotal": 40.0,
+  "tax": 3.4,
+  "discount": 0.0,
+  "additional_charges": 0.0,
+  "round_off": 0.0,
+  "total": 43.4,
+  "items": [
+    {"name": "Cold Brew", "quantity": 3, "unit_price": 5.0, "amount": 15.0},
+    {"name": "Avocado Toast", "quantity": 2, "unit_price": 12.5, "amount": 25.0}
+  ],
+  "confidence": {
+    "merchant_name": 0.97,
+    "receipt_number": 0.95,
+    "date": 0.98,
+    "currency": 0.96,
+    "subtotal": 0.97,
+    "tax": 0.96,
+    "total": 0.99
+  },
+  "tampering_analysis": {
+    "status": "NO_VISUAL_ANOMALY_DETECTED",
+    "composite_anomaly_score": 0.05,
+    "indicators": {},
+    "suspicious_regions": [],
+    "analyzed_width": 800,
+    "analyzed_height": 1100
+  }
+}
