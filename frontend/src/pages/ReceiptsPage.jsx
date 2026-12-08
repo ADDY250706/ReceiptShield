@@ -41,6 +41,8 @@ import {
   exportReceiptsCsv,
   deleteReceipt,
   getReceiptsPage,
+  permanentDeleteReceipt,
+  restoreReceipt,
   undoReceiptDecision,
 } from '../services/api';
 import { formatShortReceiptId, normalizeDuplicateInfo } from '../utils/duplicateHelpers';
@@ -256,6 +258,8 @@ export default function ReceiptsPage() {
         risk: row.risk,
         riskScore,
         originalDuplicateId,
+        daysLeft: row.days_left ?? null,
+        deletedAt: row.deleted_at || null,
         raw: row,
       };
     });
@@ -264,6 +268,7 @@ export default function ReceiptsPage() {
   const counts = data.counts || null;
   const facets = data.facets || null;
   const activeFilterCount = countActiveFilters(filters);
+  const isDeletedTab = filters.status === 'deleted';
 
   const statusTabs = [
     { id: 'all', label: 'All', count: counts?.all },
@@ -271,6 +276,7 @@ export default function ReceiptsPage() {
     { id: 'needs_review', label: 'Needs review', count: counts?.needs_review },
     { id: 'rejected', label: 'Rejected', count: counts?.rejected },
     { id: 'duplicates', label: 'Duplicates', count: counts?.duplicates },
+    { id: 'deleted', label: 'Deleted', count: counts?.deleted },
   ];
 
   const allOnPageSelected =
@@ -399,48 +405,87 @@ export default function ReceiptsPage() {
   }
 
   const [deletingId, setDeletingId] = useState(null);
+  const [restoringId, setRestoringId] = useState(null);
 
   function requestDeleteReceipt(row) {
     setOpenMenu(null);
     setDeleteTarget({
       ids: [row.receipt_id],
       label: row.merchant || formatShortReceiptId(row.receipt_id),
+      mode: isDeletedTab ? 'permanent' : 'soft',
     });
   }
 
   function requestBulkDelete() {
     if (selectedIds.length === 0) return;
     setOpenMenu(null);
+    const mode = isDeletedTab ? 'permanent' : 'soft';
     if (selectedIds.length === 1) {
       const id = selectedIds[0];
       const match = normalizedRows.find((r) => r.receipt_id === id);
       setDeleteTarget({
         ids: [id],
         label: match?.merchant || formatShortReceiptId(id),
+        mode,
       });
     } else {
       setDeleteTarget({
         ids: [...selectedIds],
         label: '',
+        mode,
       });
+    }
+  }
+
+  async function handleRestoreIds(idsToRestore) {
+    const cleanIds = (Array.isArray(idsToRestore) ? idsToRestore : [idsToRestore]).filter(Boolean);
+    if (cleanIds.length === 0 || restoringId) return;
+    setRestoringId(cleanIds.length === 1 ? cleanIds[0] : '__bulk__');
+    try {
+      const results = await Promise.allSettled(cleanIds.map((id) => restoreReceipt(id)));
+      const restored = [];
+      let firstError = null;
+      results.forEach((res, idx) => {
+        if (res.status === 'fulfilled') {
+          restored.push(cleanIds[idx]);
+        } else if (!firstError) {
+          firstError = res.reason;
+        }
+      });
+
+      if (restored.length > 0) {
+        const restoredSet = new Set(restored);
+        setSelectedIds((prev) => prev.filter((id) => !restoredSet.has(id)));
+        showToast('Restored');
+        await fetchList();
+      } else {
+        showToast(firstError?.message || 'Could not restore receipt.', 'error');
+      }
+    } catch (err) {
+      showToast(err?.message || 'Could not restore receipt.', 'error');
+    } finally {
+      setRestoringId(null);
     }
   }
 
   async function handleConfirmDeleteReceipt() {
     const ids = deleteTarget?.ids || [];
+    const mode = deleteTarget?.mode || 'soft';
     if (ids.length === 0 || deletingId) return;
     setDeletingId(ids.length === 1 ? ids[0] : '__bulk__');
     try {
-      const results = await Promise.allSettled(ids.map((id) => deleteReceipt(id)));
-      const deletedSet = new Set();
+      const deleteFn = mode === 'permanent' ? permanentDeleteReceipt : deleteReceipt;
+      const results = await Promise.allSettled(ids.map((id) => deleteFn(id)));
+      const deletedIds = [];
       let firstError = null;
       results.forEach((res, idx) => {
         if (res.status === 'fulfilled') {
-          deletedSet.add(ids[idx]);
+          deletedIds.push(ids[idx]);
         } else if (!firstError) {
           firstError = res.reason;
         }
       });
+      const deletedSet = new Set(deletedIds);
 
       setDeleteTarget(null);
       if (deletedSet.size > 0) {
@@ -451,12 +496,18 @@ export default function ReceiptsPage() {
       }
 
       if (deletedSet.size === ids.length) {
-        showToast(
-          ids.length === 1 ? 'Receipt deleted.' : `Deleted ${deletedSet.size} receipts.`
-        );
+        if (mode === 'permanent') {
+          showToast('Deleted forever');
+        } else {
+          showToast('Moved to Recently deleted', 'success', {
+            duration: 6000,
+            actionLabel: 'Undo',
+            onAction: () => handleRestoreIds(deletedIds),
+          });
+        }
       } else if (deletedSet.size > 0) {
         showToast(
-          `Deleted ${deletedSet.size} of ${ids.length} receipts; ${ids.length - deletedSet.size} failed.`,
+          `Processed ${deletedSet.size} of ${ids.length} receipts; ${ids.length - deletedSet.size} failed.`,
           'error'
         );
       } else {
@@ -955,40 +1006,65 @@ export default function ReceiptsPage() {
             </div>
 
             <div className="flex items-center gap-2 flex-wrap">
-              <button
-                type="button"
-                onClick={() => setBulkModal({ open: true, action: 'approved' })}
-                className="inline-flex items-center gap-1.5 rounded-[10px] bg-[var(--success-bg)] text-[var(--success-text)] px-3 py-1.5 text-[13px] font-semibold hover:opacity-90"
-              >
-                <CheckCircle2 className="h-4 w-4" aria-hidden="true" />
-                Approve
-              </button>
-              <button
-                type="button"
-                onClick={() => setBulkModal({ open: true, action: 'rejected' })}
-                className="inline-flex items-center gap-1.5 rounded-[10px] bg-[var(--danger-bg)] text-[var(--danger-text)] px-3 py-1.5 text-[13px] font-semibold hover:opacity-90"
-              >
-                <ShieldAlert className="h-4 w-4" aria-hidden="true" />
-                Reject
-              </button>
-              <button
-                type="button"
-                disabled={Boolean(deletingId) || selectedIds.length === 0}
-                onClick={requestBulkDelete}
-                className="inline-flex items-center gap-1.5 rounded-[10px] border border-[var(--danger-border)] bg-card text-[var(--danger-text)] px-3 py-1.5 text-[13px] font-semibold hover:bg-[var(--danger-bg)] disabled:opacity-50"
-              >
-                <Trash2 className="h-4 w-4" aria-hidden="true" />
-                Delete
-              </button>
-              <button
-                type="button"
-                disabled={exporting}
-                onClick={() => handleExportCsv(true)}
-                className="rs-btn-secondary !py-1.5 !px-3 text-[13px]"
-              >
-                <Download className="h-3.5 w-3.5" aria-hidden="true" />
-                Export selected
-              </button>
+              {isDeletedTab ? (
+                <>
+                  <button
+                    type="button"
+                    disabled={Boolean(restoringId) || selectedIds.length === 0}
+                    onClick={() => handleRestoreIds(selectedIds)}
+                    className="inline-flex items-center gap-1.5 rounded-[10px] bg-[var(--success-bg)] text-[var(--success-text)] px-3 py-1.5 text-[13px] font-semibold hover:opacity-90 disabled:opacity-50"
+                  >
+                    <RotateCcw className="h-4 w-4" aria-hidden="true" />
+                    Restore
+                  </button>
+                  <button
+                    type="button"
+                    disabled={Boolean(deletingId) || selectedIds.length === 0}
+                    onClick={requestBulkDelete}
+                    className="inline-flex items-center gap-1.5 rounded-[10px] bg-[var(--danger-bg)] text-[var(--danger-text)] px-3 py-1.5 text-[13px] font-semibold hover:opacity-90 disabled:opacity-50"
+                  >
+                    <Trash2 className="h-4 w-4" aria-hidden="true" />
+                    Delete forever
+                  </button>
+                </>
+              ) : (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => setBulkModal({ open: true, action: 'approved' })}
+                    className="inline-flex items-center gap-1.5 rounded-[10px] bg-[var(--success-bg)] text-[var(--success-text)] px-3 py-1.5 text-[13px] font-semibold hover:opacity-90"
+                  >
+                    <CheckCircle2 className="h-4 w-4" aria-hidden="true" />
+                    Approve
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setBulkModal({ open: true, action: 'rejected' })}
+                    className="inline-flex items-center gap-1.5 rounded-[10px] bg-[var(--danger-bg)] text-[var(--danger-text)] px-3 py-1.5 text-[13px] font-semibold hover:opacity-90"
+                  >
+                    <ShieldAlert className="h-4 w-4" aria-hidden="true" />
+                    Reject
+                  </button>
+                  <button
+                    type="button"
+                    disabled={Boolean(deletingId) || selectedIds.length === 0}
+                    onClick={requestBulkDelete}
+                    className="inline-flex items-center gap-1.5 rounded-[10px] border border-[var(--danger-border)] bg-card text-[var(--danger-text)] px-3 py-1.5 text-[13px] font-semibold hover:bg-[var(--danger-bg)] disabled:opacity-50"
+                  >
+                    <Trash2 className="h-4 w-4" aria-hidden="true" />
+                    Delete
+                  </button>
+                  <button
+                    type="button"
+                    disabled={exporting}
+                    onClick={() => handleExportCsv(true)}
+                    className="rs-btn-secondary !py-1.5 !px-3 text-[13px]"
+                  >
+                    <Download className="h-3.5 w-3.5" aria-hidden="true" />
+                    Export selected
+                  </button>
+                </>
+              )}
             </div>
           </div>
         )}
@@ -1040,13 +1116,19 @@ export default function ReceiptsPage() {
                           className="mt-1 h-4 w-4 accent-[var(--primary)]"
                         />
                         <div className="min-w-0">
-                          <button
-                            type="button"
-                            onClick={() => setDrawerReceiptId(row.receipt_id)}
-                            className="text-left text-[15px] font-bold text-ink hover:text-primary dark:hover:text-active-nav-text truncate block w-full"
-                          >
-                            {row.merchant || 'Not found'}
-                          </button>
+                          {isDeletedTab ? (
+                            <span className="text-left text-[15px] font-bold text-ink truncate block">
+                              {row.merchant || 'Not found'}
+                            </span>
+                          ) : (
+                            <button
+                              type="button"
+                              onClick={() => setDrawerReceiptId(row.receipt_id)}
+                              className="text-left text-[15px] font-bold text-ink hover:text-primary dark:hover:text-active-nav-text truncate block w-full"
+                            >
+                              {row.merchant || 'Not found'}
+                            </button>
+                          )}
                           <p className="text-[12px] text-muted font-mono truncate">
                             {row.invoice_number || formatShortReceiptId(row.receipt_id)}
                           </p>
@@ -1063,32 +1145,70 @@ export default function ReceiptsPage() {
 
                     <div className="flex items-center justify-between gap-2 flex-wrap pt-1">
                       <div className="flex items-center gap-1.5 flex-wrap">
-                        <DecisionStatusBadges
-                          decisionInfo={row.decisionInfo}
-                          currentUser={user}
-                          compact
-                        />
-                        <StatusPill label={`Risk ${row.riskScore}`} tone={riskBadge.tone} />
-                        <StatusPill
-                          label={`${row.flags.count} flag${row.flags.count === 1 ? '' : 's'}`}
-                          tone={row.flags.count > 0 ? 'amber' : 'neutral'}
-                        />
+                        {isDeletedTab ? (
+                          <StatusPill
+                            label={
+                              row.daysLeft === 1
+                                ? '1 day left'
+                                : `${row.daysLeft ?? 0} days left`
+                            }
+                            tone="amber"
+                          />
+                        ) : (
+                          <>
+                            <DecisionStatusBadges
+                              decisionInfo={row.decisionInfo}
+                              currentUser={user}
+                              compact
+                            />
+                            <StatusPill label={`Risk ${row.riskScore}`} tone={riskBadge.tone} />
+                            <StatusPill
+                              label={`${row.flags.count} flag${row.flags.count === 1 ? '' : 's'}`}
+                              tone={row.flags.count > 0 ? 'amber' : 'neutral'}
+                            />
+                          </>
+                        )}
                       </div>
                       <div className="flex items-center gap-3">
-                        <button
-                          type="button"
-                          onClick={() => requestDeleteReceipt(row)}
-                          className="text-[12px] font-semibold text-[var(--danger-text)] hover:underline inline-flex items-center gap-1"
-                        >
-                          <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
-                          Delete
-                        </button>
-                        <Link
-                          to={`/receipts/${row.receipt_id}`}
-                          className="text-[12px] font-semibold text-primary dark:text-active-nav-text hover:underline"
-                        >
-                          Details
-                        </Link>
+                        {isDeletedTab ? (
+                          <>
+                            <button
+                              type="button"
+                              disabled={restoringId === row.receipt_id}
+                              onClick={() => handleRestoreIds([row.receipt_id])}
+                              className="text-[12px] font-semibold text-primary dark:text-active-nav-text hover:underline inline-flex items-center gap-1 disabled:opacity-50"
+                            >
+                              <RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />
+                              Restore
+                            </button>
+                            <button
+                              type="button"
+                              disabled={deletingId === row.receipt_id}
+                              onClick={() => requestDeleteReceipt(row)}
+                              className="text-[12px] font-semibold text-[var(--danger-text)] hover:underline inline-flex items-center gap-1 disabled:opacity-50"
+                            >
+                              <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                              Delete forever
+                            </button>
+                          </>
+                        ) : (
+                          <>
+                            <button
+                              type="button"
+                              onClick={() => requestDeleteReceipt(row)}
+                              className="text-[12px] font-semibold text-[var(--danger-text)] hover:underline inline-flex items-center gap-1"
+                            >
+                              <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                              Delete
+                            </button>
+                            <Link
+                              to={`/receipts/${row.receipt_id}`}
+                              className="text-[12px] font-semibold text-primary dark:text-active-nav-text hover:underline"
+                            >
+                              Details
+                            </Link>
+                          </>
+                        )}
                       </div>
                     </div>
                   </div>
@@ -1183,8 +1303,10 @@ export default function ReceiptsPage() {
                     return (
                       <tr
                         key={row.receipt_id}
-                        onClick={() => setDrawerReceiptId(row.receipt_id)}
-                        className={`cursor-pointer transition-colors ${checked ? 'bg-soft/70' : 'hover:bg-soft/50'
+                        onClick={() => {
+                          if (!isDeletedTab) setDrawerReceiptId(row.receipt_id);
+                        }}
+                        className={`${isDeletedTab ? '' : 'cursor-pointer '}transition-colors ${checked ? 'bg-soft/70' : 'hover:bg-soft/50'
                           }`}
                       >
                         <td
@@ -1241,23 +1363,34 @@ export default function ReceiptsPage() {
 
                         {visibleColumns.decision && (
                           <td className="px-4 py-3.5 align-middle">
-                            <div className="inline-flex flex-col items-start gap-1">
-                              <div className="inline-flex items-center gap-1.5 flex-wrap">
-                                <DecisionStatusBadges
-                                  decisionInfo={row.decisionInfo}
-                                  currentUser={user}
-                                  compact
-                                />
-                                {row.dupInfo?.isUnresolved && (
-                                  <StatusPill
-                                    label="Possible duplicate"
-                                    tone="amber"
-                                    showIcon
+                            {isDeletedTab ? (
+                              <StatusPill
+                                label={
+                                  row.daysLeft === 1
+                                    ? '1 day left'
+                                    : `${row.daysLeft ?? 0} days left`
+                                }
+                                tone="amber"
+                              />
+                            ) : (
+                              <div className="inline-flex flex-col items-start gap-1">
+                                <div className="inline-flex items-center gap-1.5 flex-wrap">
+                                  <DecisionStatusBadges
+                                    decisionInfo={row.decisionInfo}
+                                    currentUser={user}
+                                    compact
                                   />
-                                )}
+                                  {row.dupInfo?.isUnresolved && (
+                                    <StatusPill
+                                      label="Possible duplicate"
+                                      tone="amber"
+                                      showIcon
+                                    />
+                                  )}
+                                </div>
+                                <ReviewedByLine item={row.raw} currentUser={user} />
                               </div>
-                              <ReviewedByLine item={row.raw} currentUser={user} />
-                            </div>
+                            )}
                           </td>
                         )}
 
@@ -1281,39 +1414,62 @@ export default function ReceiptsPage() {
                         )}
 
                         <td
-                          className="px-3 py-3.5 text-right align-middle"
+                          className="px-3 py-3.5 text-right align-middle whitespace-nowrap"
                           data-row-menu
                           onClick={(e) => e.stopPropagation()}
                         >
-                          <button
-                            type="button"
-                            aria-label={`Actions for ${row.merchant || row.receipt_id}`}
-                            aria-expanded={menuOpen}
-                            onClick={(e) => {
-                              if (menuOpen) {
-                                setOpenMenu(null);
-                                return;
-                              }
-                              const rect = e.currentTarget.getBoundingClientRect();
-                              const menuWidth = 216;
-                              const estHeight = 230;
-                              const left = Math.max(
-                                12,
-                                Math.min(window.innerWidth - menuWidth - 12, rect.right - menuWidth)
-                              );
-                              const spaceBelow = window.innerHeight - rect.bottom;
-                              const flipUp = spaceBelow < estHeight && rect.top >= estHeight;
-                              setOpenMenu({
-                                row,
-                                left,
-                                top: flipUp ? undefined : rect.bottom + 6,
-                                bottom: flipUp ? window.innerHeight - rect.top + 6 : undefined,
-                              });
-                            }}
-                            className="h-8 w-8 rounded-[8px] text-muted hover:text-ink hover:bg-soft inline-flex items-center justify-center focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary"
-                          >
-                            <MoreVertical className="h-4 w-4" aria-hidden="true" />
-                          </button>
+                          {isDeletedTab ? (
+                            <div className="inline-flex items-center gap-2">
+                              <button
+                                type="button"
+                                disabled={restoringId === row.receipt_id}
+                                onClick={() => handleRestoreIds([row.receipt_id])}
+                                className="inline-flex items-center gap-1 rounded-[8px] border border-line bg-card px-2.5 py-1 text-[12px] font-semibold text-ink hover:bg-soft disabled:opacity-50"
+                              >
+                                <RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />
+                                Restore
+                              </button>
+                              <button
+                                type="button"
+                                disabled={deletingId === row.receipt_id}
+                                onClick={() => requestDeleteReceipt(row)}
+                                className="inline-flex items-center gap-1 rounded-[8px] bg-[var(--danger-bg)] px-2.5 py-1 text-[12px] font-semibold text-[var(--danger-text)] hover:opacity-90 disabled:opacity-50"
+                              >
+                                <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                                Delete forever
+                              </button>
+                            </div>
+                          ) : (
+                            <button
+                              type="button"
+                              aria-label={`Actions for ${row.merchant || row.receipt_id}`}
+                              aria-expanded={menuOpen}
+                              onClick={(e) => {
+                                if (menuOpen) {
+                                  setOpenMenu(null);
+                                  return;
+                                }
+                                const rect = e.currentTarget.getBoundingClientRect();
+                                const menuWidth = 216;
+                                const estHeight = 230;
+                                const left = Math.max(
+                                  12,
+                                  Math.min(window.innerWidth - menuWidth - 12, rect.right - menuWidth)
+                                );
+                                const spaceBelow = window.innerHeight - rect.bottom;
+                                const flipUp = spaceBelow < estHeight && rect.top >= estHeight;
+                                setOpenMenu({
+                                  row,
+                                  left,
+                                  top: flipUp ? undefined : rect.bottom + 6,
+                                  bottom: flipUp ? window.innerHeight - rect.top + 6 : undefined,
+                                });
+                              }}
+                              className="h-8 w-8 rounded-[8px] text-muted hover:text-ink hover:bg-soft inline-flex items-center justify-center focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary"
+                            >
+                              <MoreVertical className="h-4 w-4" aria-hidden="true" />
+                            </button>
+                          )}
                         </td>
                       </tr>
                     );
@@ -1485,6 +1641,7 @@ export default function ReceiptsPage() {
         open={Boolean(deleteTarget)}
         receiptLabel={deleteTarget?.label || ''}
         count={deleteTarget?.ids?.length || 1}
+        mode={deleteTarget?.mode || 'soft'}
         submitting={Boolean(deletingId)}
         onCancel={() => {
           if (!deletingId) setDeleteTarget(null);

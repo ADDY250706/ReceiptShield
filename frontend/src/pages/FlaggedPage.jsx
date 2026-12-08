@@ -21,6 +21,7 @@ import DuplicateDecisionModal from '../components/DuplicateDecisionModal';
 import {
   getDashboardStats,
   getReceipts,
+  restoreReceipt,
   submitDuplicateDecision,
   submitReceiptDecision,
   undoDuplicateDecision,
@@ -79,6 +80,7 @@ export default function FlaggedPage() {
   const [dupLoadingAction, setDupLoadingAction] = useState({});
   const [dupErrors, setDupErrors] = useState({});
   const [dupModalError, setDupModalError] = useState('');
+  const [restoringMatchId, setRestoringMatchId] = useState(null);
 
   const loadData = useCallback(async ({ silent = false } = {}) => {
     if (!silent) setLoading(true);
@@ -819,6 +821,20 @@ export default function FlaggedPage() {
                             });
                           }}
                           onUndoDuplicate={() => handleUndoDuplicateDecision(item.receipt_id)}
+                          restoringMatchId={restoringMatchId}
+                          onRestoreDeletedMatch={async (matchedId) => {
+                            if (!matchedId || restoringMatchId) return;
+                            setRestoringMatchId(matchedId);
+                            try {
+                              await restoreReceipt(matchedId);
+                              showToast('Restored');
+                              await loadData({ silent: true });
+                            } catch (err) {
+                              showToast(err?.message || 'Could not restore receipt.', 'error');
+                            } finally {
+                              setRestoringMatchId(null);
+                            }
+                          }}
                         />
                       )}
                     </article>

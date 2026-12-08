@@ -666,8 +666,10 @@ export function getReceiptFileUrl(id, pageNumber = 1) {
 }
 
 export async function fetchReceiptFileBlobUrl(id, pageNumber = 1) {
-  const query = pageNumber > 1 ? `?page=${encodeURIComponent(pageNumber)}` : '';
-  const path = `/api/receipts/${encodeURIComponent(id)}/file${query}`;
+  const params = new URLSearchParams();
+  params.set('format', 'json');
+  if (pageNumber > 1) params.set('page', String(pageNumber));
+  const path = `/api/receipts/${encodeURIComponent(id)}/file?${params.toString()}`;
   const requestUrl = `${API_BASE_URL}${path}`;
   const response = await authorizedFetch(path, { method: 'GET' });
 
@@ -675,16 +677,32 @@ export async function fetchReceiptFileBlobUrl(id, pageNumber = 1) {
     throw await parseErrorResponse(response, 'GET', requestUrl);
   }
 
+  const respType = (response.headers.get('Content-Type') || '').toLowerCase();
+  if (respType.includes('application/json')) {
+    const meta = await response.json();
+    if (!meta?.signed_url) {
+      throw new ApiError('FILE_UNAVAILABLE', 'Signed preview URL was not provided.');
+    }
+    const signedRes = await fetch(meta.signed_url, { method: 'GET' });
+    if (!signedRes.ok) {
+      throw new ApiError('FILE_UNAVAILABLE', 'Could not load signed receipt preview.', signedRes.status);
+    }
+    const blob = await signedRes.blob();
+    return {
+      objectUrl: URL.createObjectURL(blob),
+      contentType: meta.content_type || blob.type || signedRes.headers.get('Content-Type') || '',
+    };
+  }
+
   const blob = await response.blob();
-  const objectUrl = URL.createObjectURL(blob);
   return {
-    objectUrl,
+    objectUrl: URL.createObjectURL(blob),
     contentType: blob.type || response.headers.get('Content-Type') || '',
   };
 }
 
 export async function downloadAuditReport(id) {
-  const path = `/api/receipts/${encodeURIComponent(id)}/report`;
+  const path = `/api/receipts/${encodeURIComponent(id)}/report?format=json`;
   const requestUrl = `${API_BASE_URL}${path}`;
   const response = await authorizedFetch(path, { method: 'GET' });
 
@@ -692,12 +710,29 @@ export async function downloadAuditReport(id) {
     throw await parseErrorResponse(response, 'GET', requestUrl);
   }
 
-  const blob = await response.blob();
+  let blob;
+  let filename = `ReceiptShield-Report-${id}.pdf`;
+  const respType = (response.headers.get('Content-Type') || '').toLowerCase();
+  if (respType.includes('application/json')) {
+    const meta = await response.json();
+    if (!meta?.signed_url) {
+      throw new ApiError('REPORT_UNAVAILABLE', 'Signed report URL was not provided.');
+    }
+    if (meta.filename) filename = meta.filename;
+    const signedRes = await fetch(meta.signed_url, { method: 'GET' });
+    if (!signedRes.ok) {
+      throw new ApiError('REPORT_UNAVAILABLE', 'Could not download signed audit report.', signedRes.status);
+    }
+    blob = await signedRes.blob();
+  } else {
+    blob = await response.blob();
+  }
+
   const objectUrl = URL.createObjectURL(blob);
   try {
     const link = document.createElement('a');
     link.href = objectUrl;
-    link.download = `ReceiptShield-Report-${id}.pdf`;
+    link.download = filename;
     document.body.appendChild(link);
     link.click();
     document.body.removeChild(link);
@@ -802,5 +837,37 @@ export async function deleteReceipt(receiptId) {
     return null;
   }
   return response.json().catch(() => null);
+}
+
+export async function restoreReceipt(receiptId) {
+  const payload = await requestJson(`/api/receipts/${encodeURIComponent(receiptId)}/restore`, {
+    method: 'POST',
+  });
+  receiptCache.delete(receiptId);
+  return payload;
+}
+
+export async function permanentDeleteReceipt(receiptId) {
+  const path = `/api/receipts/${encodeURIComponent(receiptId)}/permanent`;
+  const requestUrl = `${API_BASE_URL}${path}`;
+  const response = await authorizedFetch(path, { method: 'DELETE' });
+
+  if (!response.ok) {
+    throw await parseErrorResponse(response, 'DELETE', requestUrl);
+  }
+
+  receiptCache.delete(receiptId);
+  if (response.status === 204) {
+    return null;
+  }
+  return response.json().catch(() => null);
+}
+
+export async function getAuditLogs({ page = 1, pageSize = 25 } = {}) {
+  const params = new URLSearchParams({
+    page: String(page),
+    page_size: String(pageSize),
+  });
+  return requestJson(`/api/audit?${params.toString()}`, { method: 'GET' });
 }
 

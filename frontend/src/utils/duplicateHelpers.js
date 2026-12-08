@@ -110,11 +110,14 @@ function normalizeMatchEntry(rawMatch, receiptsById) {
       rawMatch.matched_at ||
       fallbackSummary.uploaded_at ||
       '',
+    deleted: Boolean(rawMatch.matched_receipt_deleted || rawSummary.deleted),
+    days_left: rawSummary.days_left ?? null,
     image_url: rawSummary.image_url || fallbackSummary.image_url || null,
   };
 
   return {
     matched_receipt_id: matchedId,
+    matchedReceiptDeleted: Boolean(rawMatch.matched_receipt_deleted || rawSummary.deleted),
     match_type: matchType,
     matchTypeLabel: getMatchTypeLabel(matchType),
     similarity: rawMatch.similarity ?? null,

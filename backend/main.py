@@ -3,17 +3,21 @@ from contextlib import asynccontextmanager
 import copy
 import csv
 from datetime import datetime, timezone
-import inspect
+import fcntl
 import io
 import json
+import os
 from pathlib import Path
+import tempfile
 import time
 
 import traceback
 from typing import Any, Callable, Literal
 
+from apscheduler.schedulers.background import BackgroundScheduler
+from apscheduler.triggers.interval import IntervalTrigger
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
+from fastapi.responses import JSONResponse, RedirectResponse, StreamingResponse
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from backend import config
@@ -31,7 +35,11 @@ from backend.database import (
     mark_receipt_paid_out,
     list_receipts,
     query_receipts,
-    delete_receipt,
+    soft_delete_receipt,
+    restore_receipt,
+    permanent_delete_receipt,
+    purge_expired,
+    list_audit_logs,
     get_receipt,
     get_receipt_by_id,
     get_dashboard_stats,
@@ -41,9 +49,12 @@ from backend.database import (
     _extract_item_flag_reasons,
 )
 from backend.storage import (
-    materialize_for_ai,
-    read_receipt_bytes,
+    StorageUnavailableError,
+    build_report_storage_key,
+    create_signed_download_url,
     delete_receipt_bytes,
+    read_receipt_bytes,
+    save_receipt_bytes,
 )
 
 from backend.decision_engine import evaluate_system_decision
@@ -74,7 +85,7 @@ load_dotenv(PROJECT_ROOT / ".env")
 
 from backend.auth import get_current_user
 from backend.upload import save_receipt
-from backend.ai_service import analyze_receipt_file
+from backend.ai_service import analyze_receipt_bytes, analyze_receipt_file
 from backend.normalizer import normalize_ai_result
 from backend.verification import verify_receipt
 from backend.duplicate_detector import (
@@ -114,6 +125,11 @@ def _serialize_receipt_response(record: dict) -> dict:
         "payout_status": hydrated.get("payout_status"),
         "paid_by": hydrated.get("paid_by"),
         "paid_at": hydrated.get("paid_at"),
+        "deleted_at": hydrated.get("deleted_at", record.get("deleted_at")),
+        "deleted_by": hydrated.get("deleted_by", record.get("deleted_by")),
+        "purge_after": hydrated.get("purge_after", record.get("purge_after")),
+        "days_left": hydrated.get("days_left"),
+        "file_missing": bool(hydrated.get("file_missing", record.get("file_missing"))),
     }
 
 
@@ -154,22 +170,81 @@ def _collect_current_matched_ids(record: dict) -> list[str]:
     return ids
 
 
-def _get_owned_receipt_or_raise(receipt_id: str, user: dict) -> dict:
+def _get_owned_receipt_or_raise(
+    receipt_id: str,
+    user: dict,
+    *,
+    include_deleted: bool = False,
+    require_result: bool = True,
+) -> dict:
     record = get_receipt_by_id(receipt_id)
-    if record is None or record["result"] is None:
+    if record is None:
         raise HTTPException(status_code=404, detail="Receipt not found.")
-    if record.get("user_id") != user["uid"]:
+    owner_uid = record.get("owner_uid") or record.get("user_id")
+    if owner_uid != user["uid"]:
         raise HTTPException(
             status_code=403,
             detail="You do not have permission to access this receipt.",
         )
+    if not include_deleted and record.get("deleted_at") is not None:
+        raise HTTPException(status_code=404, detail="Receipt not found.")
+    if require_result and record.get("result") is None:
+        raise HTTPException(status_code=404, detail="Receipt not found.")
     return record
+
+
+_SCHEDULER_LOCK_PATH = Path(tempfile.gettempdir()) / "receiptshield_purge_scheduler.lock"
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     initialize_db()
-    yield
+    scheduler: BackgroundScheduler | None = None
+    lock_fh = None
+
+    if os.getenv("DISABLE_BACKGROUND_PURGE", "").strip() != "1":
+        # Acquire single-instance OS file lock so --reload or multi-worker setups run one scheduler.
+        try:
+            lock_fh = open(_SCHEDULER_LOCK_PATH, "w", encoding="utf-8")
+            fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            lock_fh.write(str(os.getpid()))
+            lock_fh.flush()
+
+            await run_in_threadpool(purge_expired)
+            scheduler = BackgroundScheduler(timezone="UTC")
+            scheduler.add_job(
+                purge_expired,
+                trigger=IntervalTrigger(hours=24),
+                id="purge_expired_receipts",
+                replace_existing=True,
+                coalesce=True,
+                max_instances=1,
+            )
+            scheduler.start()
+        except BlockingIOError:
+            if lock_fh is not None:
+                lock_fh.close()
+                lock_fh = None
+        except Exception as exc:
+            print(f"Purge scheduler setup warning: {type(exc).__name__}: {exc}")
+
+    try:
+        yield
+    finally:
+        if scheduler is not None:
+            try:
+                scheduler.shutdown(wait=False)
+            except Exception:
+                pass
+        if lock_fh is not None:
+            try:
+                fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
+            except Exception:
+                pass
+            try:
+                lock_fh.close()
+            except Exception:
+                pass
 
 
 app = FastAPI(
@@ -242,24 +317,11 @@ async def current_user(user: dict = Depends(get_current_user)):
     }
 
 
-def _call_analyze_receipt_file(
-    stored_path: str,
-    stage_callback: Callable[[str, str, dict[str, Any] | None], None] | None = None,
-) -> dict[str, Any]:
-    """Invoke analyze_receipt_file while remaining compatible with 1-arg test mocks."""
-    if stage_callback is not None:
-        try:
-            sig = inspect.signature(analyze_receipt_file)
-            if "on_stage" in sig.parameters:
-                return analyze_receipt_file(stored_path, on_stage=stage_callback)
-        except (TypeError, ValueError):
-            pass
-    res = analyze_receipt_file(stored_path)
-    if stage_callback is not None:
-        stage_callback("preprocessing", "done", None)
-        stage_callback("extracting", "done", None)
-        stage_callback("tampering", "done", None)
-    return res
+def _cleanup_uploaded_blob(upload_data: dict) -> None:
+    try:
+        delete_receipt_bytes(upload_data.get("stored_filename") or "")
+    except Exception:
+        pass
 
 
 async def _run_analyze_pipeline(
@@ -275,11 +337,23 @@ async def _run_analyze_pipeline(
 
     _emit("preprocessing", "active", None)
 
-    # 1. Run AI analysis (Gemini extraction + tampering) concurrently with file/visual duplicate checks.
+    file_bytes = upload_data.get("file_bytes") or b""
+    ext = upload_data.get("extension") or ""
+    orig_name = upload_data.get("original_filename")
+
+    # 1. Run AI analysis (uses ephemeral tempfile deleted in finally) concurrently with duplicate checks.
     raw_ai_result, file_dups = await asyncio.gather(
-        run_in_threadpool(_call_analyze_receipt_file, upload_data["stored_path"], _emit),
+        run_in_threadpool(
+            analyze_receipt_bytes,
+            file_bytes,
+            ext,
+            orig_name,
+            _emit,
+            analyze_receipt_file,
+        ),
         run_in_threadpool(detect_file_duplicates, upload_data, user_id),
     )
+    upload_data.pop("file_bytes", None)
 
     _emit("verifying", "active", None)
     t_ver0 = time.perf_counter()
@@ -383,11 +457,11 @@ async def analyze_uploaded_receipt(
 
     except HTTPException:
         # Clean up stored file if a known HTTPException happens mid-pipeline
-        delete_receipt_bytes(upload_data.get("stored_filename") or "")
+        _cleanup_uploaded_blob(upload_data)
         raise
 
     except Exception as exc:
-        delete_receipt_bytes(upload_data.get("stored_filename") or "")
+        _cleanup_uploaded_blob(upload_data)
 
         print(f"Receipt analysis failed: {type(exc).__name__}: {exc}")
 
@@ -423,7 +497,7 @@ async def analyze_uploaded_receipt_stream(
             payload = await _run_analyze_pipeline(upload_data, user_id, emit_stage=_emit_stage)
             _enqueue("result", payload)
         except Exception as exc:
-            delete_receipt_bytes(upload_data.get("stored_filename") or "")
+            _cleanup_uploaded_blob(upload_data)
             print(f"Streaming receipt analysis failed: {type(exc).__name__}: {exc}")
             detail = exc.detail if isinstance(exc, HTTPException) else "Receipt analysis failed. Please try again."
             _enqueue("error", {"detail": str(detail)})
@@ -561,6 +635,8 @@ async def receipt_history(
     user: dict = Depends(get_current_user),
 ):
     eff_sort = sort if sort in _SORT_OPTIONS else "checked_at"
+    if (status or "").strip().lower() == "deleted":
+        await run_in_threadpool(purge_expired)
     res = query_receipts(
         user["uid"],
         status=status,
@@ -706,11 +782,12 @@ async def bulk_decide_receipts(
 
     for rid in seen_ids:
         record = get_receipt_by_id(rid)
-        if record is None or record["result"] is None:
+        if record is None or record["result"] is None or record.get("deleted_at") is not None:
             failed += 1
             results.append({"receipt_id": rid, "status": "failed", "detail": "Receipt not found."})
             continue
-        if record.get("user_id") != user["uid"]:
+        owner_uid = record.get("owner_uid") or record.get("user_id")
+        if owner_uid != user["uid"]:
             failed += 1
             results.append({"receipt_id": rid, "status": "failed", "detail": "Permission denied."})
             continue
@@ -801,11 +878,7 @@ async def receipt_details(
     receipt_id: str,
     user: dict = Depends(get_current_user),
 ):
-    record = get_receipt(receipt_id, user["uid"])
-
-    if record is None or record["result"] is None:
-        raise HTTPException(status_code=404, detail="Receipt not found.")
-
+    record = _get_owned_receipt_or_raise(receipt_id, user)
     return _serialize_receipt_response(record)
 
 
@@ -1126,9 +1199,20 @@ async def undo_receipt_duplicate_decision(
             raw_snapshot = None
 
     if not raw_snapshot:
-        stored_path = (PROJECT_ROOT / "storage" / "originals" / record["stored_filename"]).resolve()
+        fallback_bytes = None
+        if record.get("stored_filename") and not record.get("file_missing"):
+            try:
+                fallback_bytes = read_receipt_bytes(record["stored_filename"])
+            except StorageUnavailableError:
+                fallback_bytes = None
+        ext = Path(str(record.get("original_filename") or "")).suffix.lower()
         restored_dup = detect_duplicates(
-            {"sha256": record.get("sha256"), "stored_path": str(stored_path)},
+            {
+                "sha256": record.get("sha256"),
+                "visual_dhash": record.get("visual_dhash"),
+                "file_bytes": fallback_bytes,
+                "extension": ext,
+            },
             restored_result.get("receipt") or {},
             user["uid"],
             exclude_receipt_id=receipt_id,
@@ -1184,33 +1268,43 @@ async def undo_receipt_duplicate_decision(
 @api_router.get("/receipts/{receipt_id}/file")
 async def receipt_original_file(
     receipt_id: str,
+    format: str | None = Query(default=None),
     user: dict = Depends(get_current_user),
 ):
-    record = _get_owned_receipt_or_raise(receipt_id, user)
-    file_bytes = read_receipt_bytes(record["stored_filename"])
-
-    if file_bytes is None:
+    record = _get_owned_receipt_or_raise(receipt_id, user, include_deleted=False, require_result=False)
+    stored_key = record.get("stored_filename") or ""
+    if bool(record.get("file_missing")) or not stored_key:
         raise HTTPException(status_code=404, detail="Receipt file not found.")
 
-    return Response(
-        content=file_bytes,
-        media_type=record["file_type"],
-        headers={
-            "Content-Disposition": f'inline; filename="{record["original_filename"]}"'
-        },
-    )
+    try:
+        signed_url = create_signed_download_url(
+            stored_key,
+            expires_in=config.SIGNED_URL_TTL_SECONDS,
+        )
+    except StorageUnavailableError as exc:
+        raise HTTPException(
+            status_code=503,
+            detail="Receipt storage service is unavailable.",
+        ) from exc
 
+    if format == "json":
+        return {
+            "signed_url": signed_url,
+            "expires_in": config.SIGNED_URL_TTL_SECONDS,
+            "content_type": record.get("file_type"),
+            "filename": record.get("original_filename"),
+        }
+
+    return RedirectResponse(url=signed_url, status_code=307)
 
 
 @api_router.get("/receipts/{receipt_id}/report")
 async def receipt_audit_report(
     receipt_id: str,
+    format: str | None = Query(default=None),
     user: dict = Depends(get_current_user),
 ):
-    record = get_receipt(receipt_id, user["uid"])
-
-    if record is None or record["result"] is None:
-        raise HTTPException(status_code=404, detail="Receipt not found.")
+    record = _get_owned_receipt_or_raise(receipt_id, user, include_deleted=False, require_result=True)
 
     pdf_bytes = generate_audit_report({
         **record["result"],
@@ -1223,32 +1317,93 @@ async def receipt_audit_report(
         "duplicate_decision": record.get("duplicate_decision"),
     })
 
-    return Response(
-        content=pdf_bytes,
-        media_type="application/pdf",
-        headers={
-            "Content-Disposition": (
-                f'attachment; filename="ReceiptShield-{receipt_id}.pdf"'
-            )
-        },
-    )
+    report_key = build_report_storage_key(user["uid"], receipt_id)
+    report_filename = f"ReceiptShield-{receipt_id}.pdf"
+    try:
+        save_receipt_bytes(
+            pdf_bytes,
+            report_key,
+            "application/pdf",
+            upsert=True,
+        )
+        signed_url = create_signed_download_url(
+            report_key,
+            expires_in=config.SIGNED_URL_TTL_SECONDS,
+            download_filename=report_filename,
+        )
+    except StorageUnavailableError as exc:
+        raise HTTPException(
+            status_code=503,
+            detail="Report storage service is unavailable.",
+        ) from exc
+
+    if format == "json":
+        return {
+            "signed_url": signed_url,
+            "expires_in": config.SIGNED_URL_TTL_SECONDS,
+            "content_type": "application/pdf",
+            "filename": report_filename,
+        }
+
+    return RedirectResponse(url=signed_url, status_code=307)
+
 
 @api_router.delete("/receipts/{receipt_id}")
-async def remove_receipt(
+async def soft_remove_receipt(
     receipt_id: str,
     user: dict = Depends(get_current_user),
 ):
-    _get_owned_receipt_or_raise(receipt_id, user)
-    deleted = delete_receipt(receipt_id, user["uid"])
+    _get_owned_receipt_or_raise(receipt_id, user, include_deleted=False, require_result=False)
+    deleted = soft_delete_receipt(receipt_id, user["uid"])
     if deleted is None:
         raise HTTPException(status_code=404, detail="Receipt not found.")
+    return deleted
 
-    delete_receipt_bytes(deleted.get("stored_filename") or "")
 
-    return {
-        "deleted": True,
-        "receipt_id": receipt_id,
-    }
+@api_router.post("/receipts/{receipt_id}/restore")
+async def restore_deleted_receipt(
+    receipt_id: str,
+    user: dict = Depends(get_current_user),
+):
+    record = _get_owned_receipt_or_raise(receipt_id, user, include_deleted=True, require_result=False)
+    if record.get("deleted_at") is None:
+        raise HTTPException(status_code=409, detail="Receipt is not in Recently deleted.")
+    restored = restore_receipt(receipt_id, user["uid"])
+    if restored is None:
+        raise HTTPException(status_code=404, detail="Receipt not found.")
+    return _serialize_receipt_response(restored)
+
+
+@api_router.delete("/receipts/{receipt_id}/permanent")
+async def permanent_remove_receipt(
+    receipt_id: str,
+    user: dict = Depends(get_current_user),
+):
+    record = _get_owned_receipt_or_raise(receipt_id, user, include_deleted=True, require_result=False)
+    if record.get("deleted_at") is None:
+        raise HTTPException(
+            status_code=409,
+            detail="Only receipts already in Recently deleted can be permanently deleted.",
+        )
+    try:
+        res = permanent_delete_receipt(receipt_id, user["uid"])
+    except StorageUnavailableError as exc:
+        raise HTTPException(
+            status_code=503,
+            detail="Could not remove file from Supabase Storage; receipt kept in Recently deleted.",
+        ) from exc
+    if res is None:
+        raise HTTPException(status_code=404, detail="Receipt not found.")
+    return res
+
+
+@api_router.get("/audit")
+async def list_my_audit_log(
+    page: int = Query(default=1, ge=1),
+    page_size: int = Query(default=25, ge=1, le=200),
+    user: dict = Depends(get_current_user),
+):
+    return list_audit_logs(user["uid"], page=page, page_size=page_size)
 
 
 app.include_router(api_router)

@@ -150,6 +150,35 @@ test('compareSummaryFields highlights only fields that differ', () => {
   });
 });
 
+test('normalizeDuplicateInfo preserves matched_receipt_deleted flag', () => {
+  const info = normalizeDuplicateInfo({
+    receipt_id: 'r-new',
+    receipt: {
+      duplicate: {
+        status: 'unresolved',
+        matches: [
+          {
+            matched_receipt_id: 'r-trashed',
+            matched_receipt_deleted: true,
+            match_type: 'exact_file',
+            similarity: 1.0,
+            summary: {
+              merchant: 'Old Receipt',
+              deleted: true,
+              days_left: 29,
+              image_url: null,
+            },
+          },
+        ],
+      },
+    },
+  });
+  assert.equal(info.isUnresolved, true);
+  assert.equal(info.matches[0].matchedReceiptDeleted, true);
+  assert.equal(info.matches[0].summary.deleted, true);
+  assert.equal(info.matches[0].summary.days_left, 29);
+});
+
 test('isMissingDuplicateEndpointError identifies 404 and 405 missing endpoints', () => {
   assert.equal(isMissingDuplicateEndpointError({ status: 404 }), true);
   assert.equal(isMissingDuplicateEndpointError({ status: 405 }), true);

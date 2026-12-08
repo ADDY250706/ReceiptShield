@@ -13,7 +13,7 @@ from fastapi.testclient import TestClient
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "../..")))
 
 from ai_engine.receipt_parser import parse_receipt
-from backend import database
+from backend import database, storage
 from backend.auth import get_current_user
 from backend.main import app
 
@@ -33,26 +33,19 @@ def _make_png_bytes(seed: int) -> bytes:
 
 
 def _cleanup(user_ids: list[str]) -> None:
-    conn = database.get_connection()
-    try:
-        cur = conn.cursor()
+    with database.get_connection() as conn:
         for uid in user_ids:
-            rows = cur.execute(
-                "SELECT stored_filename FROM receipts WHERE user_id = ?",
+            rows = conn.execute(
+                "SELECT stored_filename FROM receipts WHERE COALESCE(owner_uid, user_id) = %s",
                 (uid,),
             ).fetchall()
             for r in rows:
-                p = os.path.abspath(os.path.join("storage/originals", r["stored_filename"]))
-                if os.path.exists(p):
-                    try:
-                        os.remove(p)
-                    except OSError:
-                        pass
-            cur.execute("DELETE FROM duplicate_dismissals WHERE user_id = ?", (uid,))
-            cur.execute("DELETE FROM receipts WHERE user_id = ?", (uid,))
-        conn.commit()
-    finally:
-        conn.close()
+                try:
+                    storage.delete_receipt_bytes(r["stored_filename"])
+                except Exception:
+                    pass
+            conn.execute("DELETE FROM duplicate_dismissals WHERE COALESCE(owner_uid, user_id) = %s", (uid,))
+            conn.execute("DELETE FROM receipts WHERE COALESCE(owner_uid, user_id) = %s", (uid,))
 
 
 def _parsed_fixture(
@@ -192,15 +185,19 @@ def run_tests() -> None:
         # Move id2 reviewed_at +65 seconds after checked_at to test exact duration math
         with database.get_connection() as conn:
             row2 = conn.execute(
-                "SELECT checked_at FROM receipts WHERE receipt_id = ?", (id2,)
+                "SELECT checked_at FROM receipts WHERE receipt_id = %s", (id2,)
             ).fetchone()
-            chk2_dt = datetime.fromisoformat(row2["checked_at"].replace("Z", "+00:00"))
-            rev2_iso = (chk2_dt + timedelta(seconds=65)).strftime("%Y-%m-%dT%H:%M:%SZ")
-            conn.execute(
-                "UPDATE receipts SET reviewed_at = ?, decided_at = ? WHERE receipt_id = ?",
-                (rev2_iso, rev2_iso, id2),
+            raw_chk2 = row2["checked_at"]
+            chk2_dt = (
+                raw_chk2
+                if isinstance(raw_chk2, datetime)
+                else datetime.fromisoformat(str(raw_chk2).replace("Z", "+00:00"))
             )
-            conn.commit()
+            rev2_dt = chk2_dt + timedelta(seconds=65)
+            conn.execute(
+                "UPDATE receipts SET reviewed_at = %s, decided_at = %s WHERE receipt_id = %s",
+                (rev2_dt, rev2_dt, id2),
+            )
 
         today_utc = datetime.now(timezone.utc).strftime("%Y-%m-%d")
         week_ago = (datetime.now(timezone.utc) - timedelta(days=6)).strftime("%Y-%m-%d")

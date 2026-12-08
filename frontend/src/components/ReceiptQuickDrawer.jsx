@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { CheckCircle2, ExternalLink, ShieldAlert, Trash2, X } from 'lucide-react';
-import { deleteReceipt, getReceipt, submitReceiptDecision } from '../services/api';
+import { deleteReceipt, getReceipt, restoreReceipt, submitReceiptDecision } from '../services/api';
 import { formatMoney, getFieldInfo } from '../utils/formatters';
 import { extractReceiptDecision, getRiskLevelBadge } from '../utils/statusMappings';
 import { extractRowFlags } from '../utils/receiptFilters';
@@ -156,12 +156,25 @@ export default function ReceiptQuickDrawer({
 
   async function handleConfirmDelete() {
     if (!receiptId || deleting) return;
+    const targetId = receiptId;
     setDeleting(true);
     try {
-      await deleteReceipt(receiptId);
+      await deleteReceipt(targetId);
       setDeleteOpen(false);
-      showToast('Receipt deleted.');
-      onReceiptUpdated?.(null, receiptId);
+      showToast('Moved to Recently deleted', 'success', {
+        duration: 6000,
+        actionLabel: 'Undo',
+        onAction: async () => {
+          try {
+            await restoreReceipt(targetId);
+            showToast('Restored');
+            onReceiptUpdated?.(null, targetId);
+          } catch (err) {
+            showToast(err?.message || 'Could not restore receipt.', 'error');
+          }
+        },
+      });
+      onReceiptUpdated?.(null, targetId);
       dialogRef.current?.close();
     } catch (err) {
       showToast(err?.message || 'Failed to delete receipt.', 'error');

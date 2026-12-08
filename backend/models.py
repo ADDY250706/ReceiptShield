@@ -121,6 +121,7 @@ class VerificationData(BaseModel):
 class DuplicateResult(BaseModel):
     status: str = "NOT_CHECKED"
     matched_receipt_id: str | None = None
+    matched_receipt_deleted: bool = False
     similarity: float | None = None
     message: str | None = None
 
@@ -238,3 +239,47 @@ class DashboardStats(BaseModel):
     overridden: int = 0
     shadow_mode: bool = False
     rules_version: str | None = None
+
+
+class SoftDeleteResponse(BaseModel):
+    deleted: bool = True
+    receipt_id: str
+    deleted_at: str
+    purge_after: str
+
+
+class PermanentDeleteResponse(BaseModel):
+    deleted: bool = True
+    permanent: bool = True
+    receipt_id: str
+
+
+class SignedUrlResponse(BaseModel):
+    signed_url: str
+    expires_in: int
+    content_type: str | None = None
+    filename: str | None = None
+
+
+class AuditLogEntry(BaseModel):
+    id: int
+    receipt_id: str
+    owner_uid: str
+    actor: str
+    action: str
+    decision: str | None = None
+    decision_source: str | None = None
+    risk_score: int | None = None
+    amount: float | None = None
+    currency: str | None = None
+    merchant_name: str | None = None
+    file_hash_sha256: str | None = None
+    reason_codes: list[str] = Field(default_factory=list)
+    created_at: str
+
+
+class AuditLogPageResponse(BaseModel):
+    items: list[AuditLogEntry] = Field(default_factory=list)
+    total: int = 0
+    page: int = 1
+    page_size: int = 25

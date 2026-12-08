@@ -106,6 +106,8 @@ export default function DuplicateCompareCard({
   onOpenConfirmDuplicate,
   onOpenNotDuplicate,
   onUndoDuplicate,
+  onRestoreDeletedMatch,
+  restoringMatchId = null,
   actionLoading = null, // 'confirm' | 'dismiss' | 'undo' | null
   actionError = '',
 }) {
@@ -168,7 +170,26 @@ export default function DuplicateCompareCard({
           )}
         </div>
 
-        {activeMatch && (
+        {activeMatch && activeMatch.matchedReceiptDeleted ? (
+          <div className="flex items-center gap-2 flex-wrap">
+            <StatusPill label="Matches a deleted receipt" tone="amber" showIcon />
+            {onRestoreDeletedMatch && (
+              <button
+                type="button"
+                disabled={restoringMatchId === activeMatch.matched_receipt_id}
+                onClick={() => onRestoreDeletedMatch(activeMatch.matched_receipt_id)}
+                className="rs-btn-secondary !py-1 !px-2.5 text-[12px]"
+              >
+                {restoringMatchId === activeMatch.matched_receipt_id ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+                ) : (
+                  <RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />
+                )}
+                Restore
+              </button>
+            )}
+          </div>
+        ) : activeMatch ? (
           <Link
             to={`/receipts/${activeMatch.matched_receipt_id}`}
             className="inline-flex items-center gap-1.5 text-[12px] font-semibold text-primary dark:text-active-nav-text hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary rounded"
@@ -176,7 +197,7 @@ export default function DuplicateCompareCard({
             View original ({formatShortReceiptId(activeMatch.matched_receipt_id)})
             <ExternalLink className="h-3.5 w-3.5" aria-hidden="true" />
           </Link>
-        )}
+        ) : null}
       </div>
 
       {matches.length > 1 && duplicateInfo.isUnresolved && (

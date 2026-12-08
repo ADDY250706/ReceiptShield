@@ -28,6 +28,7 @@ import {
   deleteReceipt,
   downloadAuditReport,
   getReceipt,
+  restoreReceipt,
   submitDuplicateDecision,
   submitReceiptDecision,
   undoDuplicateDecision,
@@ -136,6 +137,7 @@ export default function ResultPage() {
   const [dupModalError, setDupModalError] = useState('');
   const [deleteConfirmOpen, setDeleteConfirmOpen] = useState(false);
   const [deleting, setDeleting] = useState(false);
+  const [restoringMatchId, setRestoringMatchId] = useState(null);
 
   const loadReceipt = useCallback(async () => {
     setLoading(true);
@@ -216,16 +218,43 @@ export default function ResultPage() {
 
   async function handleConfirmDelete() {
     if (!data?.receipt_id || deleting) return;
+    const deletedId = data.receipt_id;
     setDeleting(true);
     try {
-      await deleteReceipt(data.receipt_id);
+      await deleteReceipt(deletedId);
       setDeleteConfirmOpen(false);
-      showToast('Receipt deleted.');
+      showToast('Moved to Recently deleted', 'success', {
+        duration: 6000,
+        actionLabel: 'Undo',
+        onAction: async () => {
+          try {
+            await restoreReceipt(deletedId);
+            showToast('Restored');
+            navigate(`/receipts/${deletedId}`);
+          } catch (err) {
+            showToast(err?.message || 'Could not restore receipt.', 'error');
+          }
+        },
+      });
       navigate('/receipts', { replace: true });
     } catch (err) {
       showToast(err?.message || 'Failed to delete receipt.', 'error');
     } finally {
       setDeleting(false);
+    }
+  }
+
+  async function handleRestoreDeletedMatch(matchedId) {
+    if (!matchedId || restoringMatchId) return;
+    setRestoringMatchId(matchedId);
+    try {
+      await restoreReceipt(matchedId);
+      showToast('Restored');
+      await loadReceipt();
+    } catch (err) {
+      showToast(err?.message || 'Could not restore receipt.', 'error');
+    } finally {
+      setRestoringMatchId(null);
     }
   }
 
@@ -1186,6 +1215,8 @@ export default function ResultPage() {
                       setDupModalState({ open: true, mode: 'not_duplicate', match });
                     }}
                     onUndoDuplicate={handleUndoDuplicate}
+                    onRestoreDeletedMatch={handleRestoreDeletedMatch}
+                    restoringMatchId={restoringMatchId}
                   />
                 </div>
               ) : (

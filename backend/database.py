@@ -1,181 +1,78 @@
+"""PostgreSQL persistence layer (Supabase), soft-delete trash lifecycle, purge, and append-only audit log."""
+
+from __future__ import annotations
+
 from datetime import date as dt_date, datetime, timedelta, timezone
 import json
+import logging
+import math
 import os
 from pathlib import Path
-import sqlite3
+import re
+from typing import Any
+
+import psycopg
+from psycopg.rows import dict_row
 
 from backend import config
 from backend.currency import to_minor_units, validate_currency_code
 from backend.decision_engine import evaluate_system_decision
+from backend.storage import StorageUnavailableError, delete_receipt_bytes
+
+logger = logging.getLogger(__name__)
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
-CUSTOM_DB_PATH = os.getenv("SQLITE_DB_PATH", "").strip()
-DB_PATH = Path(CUSTOM_DB_PATH) if CUSTOM_DB_PATH else (PROJECT_ROOT / "storage" / "receiptshield.db")
+MIGRATION_PATH = PROJECT_ROOT / "backend" / "migrations" / "001_init.sql"
+_PURGE_ADVISORY_LOCK_KEY = 88421019
+
+
+def _get_db_url() -> str:
+    url = os.getenv("SUPABASE_DB_URL", "").strip() or config.SUPABASE_DB_URL
+    if not url:
+        raise RuntimeError("SUPABASE_DB_URL is not configured.")
+    return url
+
+
+def _get_pg_schema() -> str | None:
+    raw = os.getenv("PG_SCHEMA", "").strip()
+    if not raw:
+        return None
+    if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", raw):
+        raise ValueError(f"Invalid PG_SCHEMA identifier: {raw!r}")
+    return raw
 
 
 def get_connection():
-    DB_PATH.parent.mkdir(parents=True, exist_ok=True)
-    connection = sqlite3.connect(DB_PATH)
-    connection.row_factory = sqlite3.Row
-    connection.execute("PRAGMA foreign_keys = ON")
-    return connection
-
-
-def _ensure_receipt_columns(connection: sqlite3.Connection):
-    """Add currency, review, and duplicate-resolution columns without breaking legacy DBs."""
-    existing_cols = {
-        row["name"]
-        for row in connection.execute("PRAGMA table_info(receipts)").fetchall()
-    }
-    migrations = [
-        ("currency", "TEXT"),
-        ("currency_symbol", "TEXT"),
-        ("currency_confidence", "TEXT"),
-        ("currency_needs_review", "INTEGER NOT NULL DEFAULT 0"),
-        ("detected_currency", "TEXT"),
-        ("detected_currency_symbol", "TEXT"),
-        ("currency_confirmed_by", "TEXT"),
-        ("currency_confirmed_at", "TEXT"),
-        ("total_minor_units", "INTEGER"),
-        ("review_status", "TEXT"),
-        ("reviewed_by", "TEXT"),
-        ("reviewed_at", "TEXT"),
-        ("review_note", "TEXT"),
-        ("duplicate_status", "TEXT"),
-        ("duplicate_decision", "TEXT"),
-        ("duplicate_of", "TEXT"),
-        ("duplicate_note", "TEXT"),
-        ("duplicate_decided_by", "TEXT"),
-        ("duplicate_decided_at", "TEXT"),
-        ("duplicate_snapshot_json", "TEXT"),
-        ("system_decision", "TEXT"),
-        ("final_decision", "TEXT"),
-        ("decision_source", "TEXT"),
-        ("decision_reasons_json", "TEXT"),
-        ("decided_by", "TEXT"),
-        ("decided_at", "TEXT"),
-        ("rules_version", "TEXT"),
-        ("spot_check", "INTEGER NOT NULL DEFAULT 0"),
-        ("decision_note", "TEXT"),
-        ("decision_snapshot_json", "TEXT"),
-        ("payout_status", "TEXT"),
-        ("paid_by", "TEXT"),
-        ("paid_at", "TEXT"),
-        ("checked_at", "TEXT"),
-        ("visual_dhash", "TEXT"),
-    ]
-    for col_name, col_def in migrations:
-        if col_name not in existing_cols:
-            connection.execute(f"ALTER TABLE receipts ADD COLUMN {col_name} {col_def}")
-
-    connection.execute("""
-        CREATE TABLE IF NOT EXISTS duplicate_dismissals (
-            user_id TEXT NOT NULL,
-            receipt_id TEXT NOT NULL,
-            matched_receipt_id TEXT NOT NULL,
-            note TEXT,
-            decided_by TEXT,
-            decided_at TEXT NOT NULL,
-            PRIMARY KEY (user_id, receipt_id, matched_receipt_id)
-        )
-    """)
+    """Return a psycopg connection to Supabase Postgres with sslmode=require and autocommit."""
+    conn = psycopg.connect(
+        _get_db_url(),
+        sslmode="require",
+        row_factory=dict_row,
+        autocommit=True,
+        connect_timeout=15,
+    )
+    schema = _get_pg_schema()
+    if schema:
+        with conn.cursor() as cur:
+            cur.execute(f'SET search_path TO "{schema}", public')
+    return conn
 
 
 def initialize_db():
+    """Ensure tables, triggers, indexes, and RLS exist in the configured Postgres schema."""
+    sql_text = MIGRATION_PATH.read_text(encoding="utf-8")
     with get_connection() as connection:
-        connection.execute("""
-            CREATE TABLE IF NOT EXISTS receipts (
-                receipt_id TEXT PRIMARY KEY,
-                user_id TEXT NOT NULL,
-                original_filename TEXT NOT NULL,
-                stored_filename TEXT NOT NULL,
-                file_type TEXT NOT NULL,
-                file_size INTEGER NOT NULL,
-                sha256 TEXT NOT NULL,
-                merchant TEXT,
-                receipt_number TEXT,
-                receipt_date TEXT,
-                currency TEXT,
-                currency_symbol TEXT,
-                currency_confidence TEXT,
-                currency_needs_review INTEGER NOT NULL DEFAULT 0,
-                detected_currency TEXT,
-                detected_currency_symbol TEXT,
-                currency_confirmed_by TEXT,
-                currency_confirmed_at TEXT,
-                total REAL,
-                total_minor_units INTEGER,
-                review_status TEXT,
-                reviewed_by TEXT,
-                reviewed_at TEXT,
-                review_note TEXT,
-                duplicate_status TEXT,
-                duplicate_decision TEXT,
-                duplicate_of TEXT,
-                duplicate_note TEXT,
-                duplicate_decided_by TEXT,
-                duplicate_decided_at TEXT,
-                duplicate_snapshot_json TEXT,
-                system_decision TEXT,
-                final_decision TEXT,
-                decision_source TEXT,
-                decision_reasons_json TEXT,
-                decided_by TEXT,
-                decided_at TEXT,
-                rules_version TEXT,
-                spot_check INTEGER NOT NULL DEFAULT 0,
-                decision_note TEXT,
-                decision_snapshot_json TEXT,
-                payout_status TEXT,
-                paid_by TEXT,
-                paid_at TEXT,
-                checked_at TEXT,
-                visual_dhash TEXT,
-                status TEXT NOT NULL DEFAULT 'PROCESSING',
-                result_json TEXT,
-                created_at TEXT NOT NULL
-            )
-        """)
-        _ensure_receipt_columns(connection)
-        connection.execute("""
-            CREATE INDEX IF NOT EXISTS idx_receipts_user_created
-            ON receipts(user_id, created_at)
-        """)
-        connection.execute("""
-            CREATE INDEX IF NOT EXISTS idx_receipts_user_sha256
-            ON receipts(user_id, sha256)
-        """)
+        with connection.cursor() as cur:
+            cur.execute(sql_text)
 
 
-def create_receipt(upload_data: dict, user_id: str):
-    created_at = datetime.now(timezone.utc).isoformat()
-
-    with get_connection() as connection:
-        _ensure_receipt_columns(connection)
-        connection.execute("""
-            INSERT INTO receipts (
-                receipt_id, user_id, original_filename, stored_filename,
-                file_type, file_size, sha256, visual_dhash, status, created_at
-            )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        """, (
-            upload_data["receipt_id"],
-            user_id,
-            upload_data["original_filename"],
-            upload_data["stored_filename"],
-            upload_data["file_type"],
-            upload_data["file_size"],
-            upload_data["sha256"],
-            upload_data.get("visual_dhash"),
-            "PROCESSING",
-            created_at,
-        ))
-
-
-def _format_utc_z(raw_ts: str | None) -> str | None:
-    """Normalize an ISO-8601 timestamp into UTC with 'Z' suffix."""
+def _format_utc_z(raw_ts: datetime | str | None) -> str | None:
+    """Normalize a datetime or ISO-8601 timestamp into UTC with 'Z' suffix."""
     if not raw_ts:
         return None
+    if isinstance(raw_ts, datetime):
+        dt = raw_ts if raw_ts.tzinfo else raw_ts.replace(tzinfo=timezone.utc)
+        return dt.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     text = str(raw_ts).strip()
     if not text:
         return None
@@ -188,8 +85,200 @@ def _format_utc_z(raw_ts: str | None) -> str | None:
         return text
 
 
-def _normalize_receipt_date_info(raw_date: str | None, verification: dict | None) -> tuple[str | None, bool, str | None]:
-    """Return (iso_calendar_date_or_none, is_valid_calendar_date, raw_date_text)."""
+def _parse_ts(raw_ts: datetime | str | None) -> datetime | None:
+    if not raw_ts:
+        return None
+    if isinstance(raw_ts, datetime):
+        dt = raw_ts if raw_ts.tzinfo else raw_ts.replace(tzinfo=timezone.utc)
+        return dt.astimezone(timezone.utc)
+    text = str(raw_ts).strip()
+    if not text:
+        return None
+    try:
+        dt = datetime.fromisoformat(text.replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone(timezone.utc)
+    except ValueError:
+        return None
+
+
+def _compute_days_left(purge_after: datetime | str | None) -> int | None:
+    dt = _parse_ts(purge_after)
+    if dt is None:
+        return None
+    remaining_sec = (dt - datetime.now(timezone.utc)).total_seconds()
+    if remaining_sec <= 0:
+        return 0
+    return int(math.ceil(remaining_sec / 86400.0))
+
+
+def _parse_json_value(raw: Any, default: Any = None) -> Any:
+    if raw is None:
+        return default
+    if isinstance(raw, (dict, list)):
+        return raw
+    if isinstance(raw, str):
+        try:
+            return json.loads(raw)
+        except (ValueError, TypeError):
+            return default
+    return default
+
+
+def _to_audit_decision(raw: str | None) -> str | None:
+    if not raw:
+        return None
+    val = str(raw).strip().lower()
+    if val in {"passed", "approved"}:
+        return "PASSED"
+    if val == "rejected":
+        return "REJECTED"
+    if val == "needs_review":
+        return "NEEDS_REVIEW"
+    return None
+
+
+def _to_audit_source(raw: str | None) -> str | None:
+    if not raw:
+        return None
+    val = str(raw).strip().lower()
+    if val in {"system", "auto"}:
+        return "AUTO"
+    if val in {"user", "manual"}:
+        return "MANUAL"
+    return None
+
+
+def _extract_reason_codes(reasons: list | None, breakdown: list | None = None) -> list[str]:
+    codes: list[str] = []
+    seen: set[str] = set()
+    for entry in list(reasons or []) + list(breakdown or []):
+        if isinstance(entry, dict):
+            code = str(entry.get("key") or entry.get("reason_key") or "").strip()
+        elif isinstance(entry, str):
+            code = entry.strip()
+        else:
+            code = ""
+        if code and code not in seen:
+            seen.add(code)
+            codes.append(code)
+    return codes
+
+
+def write_audit_entry(
+    connection,
+    *,
+    receipt_id: str,
+    owner_uid: str,
+    actor: str,
+    action: str,
+    decision: str | None = None,
+    decision_source: str | None = None,
+    risk_score: int | None = None,
+    amount: float | None = None,
+    currency: str | None = None,
+    merchant_name: str | None = None,
+    file_hash_sha256: str | None = None,
+    reason_codes: list[str] | None = None,
+) -> None:
+    """
+    Append an immutable audit_log row.
+    Never stores raw images, OCR text, addresses, GSTIN, card digits, or personal notes.
+    """
+    clean_codes = [str(c).strip() for c in (reason_codes or []) if str(c).strip()]
+    clean_merchant = str(merchant_name).strip()[:200] if merchant_name else None
+    clean_currency = str(currency).strip().upper()[:8] if currency else None
+    with connection.cursor() as cur:
+        cur.execute(
+            """
+            INSERT INTO audit_log (
+                receipt_id, owner_uid, actor, action, decision, decision_source,
+                risk_score, amount, currency, merchant_name, file_hash_sha256,
+                reason_codes
+            ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s::jsonb)
+            """,
+            (
+                receipt_id,
+                owner_uid,
+                actor,
+                action,
+                _to_audit_decision(decision),
+                _to_audit_source(decision_source),
+                int(risk_score) if risk_score is not None else None,
+                float(amount) if amount is not None else None,
+                clean_currency,
+                clean_merchant,
+                file_hash_sha256,
+                json.dumps(clean_codes),
+            ),
+        )
+
+
+def list_audit_logs(
+    owner_uid: str,
+    *,
+    page: int = 1,
+    page_size: int = 25,
+) -> dict:
+    """Return paginated append-only audit log entries for a single user."""
+    eff_page = max(1, int(page or 1))
+    eff_size = max(1, min(200, int(page_size or 25)))
+    offset = (eff_page - 1) * eff_size
+
+    with get_connection() as connection:
+        with connection.cursor() as cur:
+            cur.execute(
+                "SELECT COUNT(*) AS cnt FROM audit_log WHERE owner_uid = %s",
+                (owner_uid,),
+            )
+            total = int(cur.fetchone()["cnt"])
+            cur.execute(
+                """
+                SELECT id, receipt_id, owner_uid, actor, action, decision, decision_source,
+                       risk_score, amount, currency, merchant_name, file_hash_sha256,
+                       reason_codes, created_at
+                FROM audit_log
+                WHERE owner_uid = %s
+                ORDER BY created_at DESC, id DESC
+                LIMIT %s OFFSET %s
+                """,
+                (owner_uid, eff_size, offset),
+            )
+            rows = cur.fetchall()
+
+    items = []
+    for r in rows:
+        codes = _parse_json_value(r.get("reason_codes"), [])
+        items.append({
+            "id": int(r["id"]),
+            "receipt_id": r["receipt_id"],
+            "owner_uid": r["owner_uid"],
+            "actor": r["actor"],
+            "action": r["action"],
+            "decision": r.get("decision"),
+            "decision_source": r.get("decision_source"),
+            "risk_score": r.get("risk_score"),
+            "amount": r.get("amount"),
+            "currency": r.get("currency"),
+            "merchant_name": r.get("merchant_name"),
+            "file_hash_sha256": r.get("file_hash_sha256"),
+            "reason_codes": codes if isinstance(codes, list) else [],
+            "created_at": _format_utc_z(r.get("created_at")),
+        })
+
+    return {
+        "items": items,
+        "total": total,
+        "page": eff_page,
+        "page_size": eff_size,
+    }
+
+
+def _normalize_receipt_date_info(
+    raw_date: str | None,
+    verification: dict | None,
+) -> tuple[str | None, bool, str | None]:
     raw_text = str(raw_date).strip() if raw_date is not None and str(raw_date).strip() else None
     if not raw_text:
         return None, False, None
@@ -203,28 +292,64 @@ def _normalize_receipt_date_info(raw_date: str | None, verification: dict | None
     return raw_text, True, raw_text
 
 
+def create_receipt(upload_data: dict, user_id: str) -> None:
+    """Insert initial PROCESSING receipt record and append UPLOADED audit entry."""
+    created_at = datetime.now(timezone.utc)
+    with get_connection() as connection:
+        with connection.transaction():
+            with connection.cursor() as cur:
+                cur.execute(
+                    """
+                    INSERT INTO receipts (
+                        receipt_id, owner_uid, user_id, original_filename, stored_filename,
+                        file_type, file_size, sha256, visual_dhash, status, created_at
+                    )
+                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                    """,
+                    (
+                        upload_data["receipt_id"],
+                        user_id,
+                        user_id,
+                        upload_data["original_filename"],
+                        upload_data["stored_filename"],
+                        upload_data["file_type"],
+                        int(upload_data["file_size"]),
+                        upload_data["sha256"],
+                        upload_data.get("visual_dhash"),
+                        "PROCESSING",
+                        created_at,
+                    ),
+                )
+            write_audit_entry(
+                connection,
+                receipt_id=upload_data["receipt_id"],
+                owner_uid=user_id,
+                actor=user_id,
+                action="UPLOADED",
+                file_hash_sha256=upload_data.get("sha256"),
+                reason_codes=[],
+            )
+
+
 def update_receipt_result(
     receipt_id: str,
     user_id: str,
     result: dict,
     status: str = "COMPLETED",
 ):
+    """Save completed extraction/verification/decision state and write DECISION_AUTO audit entry."""
     receipt = result.get("receipt", result)
-
     merchant = receipt.get("merchant")
-    receipt_number = (
-        receipt.get("invoice_number")
-        or receipt.get("receipt_number")
-    )
+    receipt_number = receipt.get("invoice_number") or receipt.get("receipt_number")
     receipt_date = receipt.get("date")
     currency, is_valid = validate_currency_code(receipt.get("currency"))
     if not is_valid:
         currency = None
     currency_symbol = receipt.get("currency_symbol")
     currency_confidence = receipt.get("currency_confidence")
-    currency_needs_review = 1 if (
+    currency_needs_review = bool(
         receipt.get("currency_needs_review") or not is_valid or currency is None
-    ) else 0
+    )
     detected_currency = (
         receipt.get("detected_currency")
         if "detected_currency" in receipt
@@ -248,134 +373,168 @@ def update_receipt_result(
     dec_reasons = result.get("decision_reasons")
     dec_reasons_json = json.dumps(dec_reasons, default=str) if dec_reasons is not None else None
     dec_by = result.get("decided_by")
-    dec_at = result.get("decided_at")
+    dec_at = _parse_ts(result.get("decided_at"))
     rules_ver = result.get("rules_version")
     dup_of = result.get("duplicate_of")
     dup_dec = result.get("duplicate_decision")
     dup_stat = result.get("duplicate_status")
-    spot_chk = 1 if result.get("spot_check") else 0
-    chk_at = _format_utc_z(result.get("checked_at")) or datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    spot_chk = bool(result.get("spot_check"))
+    chk_at = _parse_ts(result.get("checked_at")) or datetime.now(timezone.utc)
 
     with get_connection() as connection:
-        _ensure_receipt_columns(connection)
-        if has_decision:
-            connection.execute("""
-                UPDATE receipts
-                SET merchant = ?, receipt_number = ?, receipt_date = ?,
-                    currency = ?, currency_symbol = ?, currency_confidence = ?,
-                    currency_needs_review = ?, detected_currency = ?,
-                    detected_currency_symbol = ?, total = ?, total_minor_units = ?,
-                    system_decision = ?, final_decision = ?, decision_source = ?,
-                    decision_reasons_json = ?, decided_by = ?, decided_at = ?,
-                    rules_version = ?, spot_check = ?, checked_at = ?,
-                    duplicate_of = COALESCE(duplicate_of, ?),
-                    duplicate_decision = COALESCE(duplicate_decision, ?),
-                    duplicate_status = COALESCE(duplicate_status, ?),
-                    status = ?, result_json = ?
-                WHERE receipt_id = ? AND user_id = ?
-            """, (
-                merchant,
-                receipt_number,
-                receipt_date,
-                currency,
-                currency_symbol,
-                currency_confidence,
-                currency_needs_review,
-                detected_currency,
-                detected_currency_symbol,
-                total,
-                total_minor_units,
-                sys_dec,
-                fin_dec,
-                dec_src,
-                dec_reasons_json,
-                dec_by,
-                dec_at,
-                rules_ver,
-                spot_chk,
-                chk_at,
-                dup_of,
-                dup_dec,
-                dup_stat,
-                status,
-                result_json,
-                receipt_id,
-                user_id,
-            ))
-        else:
-            connection.execute("""
-                UPDATE receipts
-                SET merchant = ?, receipt_number = ?, receipt_date = ?,
-                    currency = ?, currency_symbol = ?, currency_confidence = ?,
-                    currency_needs_review = ?, detected_currency = ?,
-                    detected_currency_symbol = ?, total = ?, total_minor_units = ?,
-                    checked_at = ?, status = ?, result_json = ?
-                WHERE receipt_id = ? AND user_id = ?
-            """, (
-                merchant,
-                receipt_number,
-                receipt_date,
-                currency,
-                currency_symbol,
-                currency_confidence,
-                currency_needs_review,
-                detected_currency,
-                detected_currency_symbol,
-                total,
-                total_minor_units,
-                chk_at,
-                status,
-                result_json,
-                receipt_id,
-                user_id,
-            ))
+        with connection.transaction():
+            with connection.cursor() as cur:
+                if has_decision:
+                    cur.execute(
+                        """
+                        UPDATE receipts
+                        SET merchant = %s, receipt_number = %s, receipt_date = %s,
+                            currency = %s, currency_symbol = %s, currency_confidence = %s,
+                            currency_needs_review = %s, detected_currency = %s,
+                            detected_currency_symbol = %s, total = %s, total_minor_units = %s,
+                            system_decision = %s, final_decision = %s, decision_source = %s,
+                            decision_reasons_json = %s, decided_by = %s, decided_at = %s,
+                            rules_version = %s, spot_check = %s, checked_at = %s,
+                            duplicate_of = COALESCE(duplicate_of, %s),
+                            duplicate_decision = COALESCE(duplicate_decision, %s),
+                            duplicate_status = COALESCE(duplicate_status, %s),
+                            status = %s, result_json = %s::jsonb
+                        WHERE receipt_id = %s AND COALESCE(owner_uid, user_id) = %s
+                        RETURNING sha256
+                        """,
+                        (
+                            merchant,
+                            receipt_number,
+                            receipt_date,
+                            currency,
+                            currency_symbol,
+                            currency_confidence,
+                            currency_needs_review,
+                            detected_currency,
+                            detected_currency_symbol,
+                            total,
+                            total_minor_units,
+                            sys_dec,
+                            fin_dec,
+                            dec_src,
+                            dec_reasons_json,
+                            dec_by,
+                            dec_at,
+                            rules_ver,
+                            spot_chk,
+                            chk_at,
+                            dup_of,
+                            dup_dec,
+                            dup_stat,
+                            status,
+                            result_json,
+                            receipt_id,
+                            user_id,
+                        ),
+                    )
+                    updated_meta = cur.fetchone()
+                    if has_decision and status == "COMPLETED":
+                        risk_score = (result.get("risk") or {}).get("score")
+                        reason_codes = _extract_reason_codes(
+                            dec_reasons,
+                            (result.get("risk") or {}).get("breakdown"),
+                        )
+                        write_audit_entry(
+                            connection,
+                            receipt_id=receipt_id,
+                            owner_uid=user_id,
+                            actor="system",
+                            action="DECISION_AUTO",
+                            decision=fin_dec or sys_dec,
+                            decision_source="AUTO",
+                            risk_score=risk_score,
+                            amount=total,
+                            currency=currency,
+                            merchant_name=merchant,
+                            file_hash_sha256=(updated_meta or {}).get("sha256"),
+                            reason_codes=reason_codes,
+                        )
+                else:
+                    cur.execute(
+                        """
+                        UPDATE receipts
+                        SET merchant = %s, receipt_number = %s, receipt_date = %s,
+                            currency = %s, currency_symbol = %s, currency_confidence = %s,
+                            currency_needs_review = %s, detected_currency = %s,
+                            detected_currency_symbol = %s, total = %s, total_minor_units = %s,
+                            checked_at = %s, status = %s, result_json = %s::jsonb
+                        WHERE receipt_id = %s AND COALESCE(owner_uid, user_id) = %s
+                        """,
+                        (
+                            merchant,
+                            receipt_number,
+                            receipt_date,
+                            currency,
+                            currency_symbol,
+                            currency_confidence,
+                            currency_needs_review,
+                            detected_currency,
+                            detected_currency_symbol,
+                            total,
+                            total_minor_units,
+                            chk_at,
+                            status,
+                            result_json,
+                            receipt_id,
+                            user_id,
+                        ),
+                    )
 
 
 def get_dismissed_match_ids(
     receipt_id: str,
     user_id: str,
-    connection: sqlite3.Connection | None = None,
+    connection=None,
 ) -> set[str]:
     if not receipt_id or not user_id:
         return set()
     if connection is not None:
-        rows = connection.execute(
-            """
-            SELECT matched_receipt_id
-            FROM duplicate_dismissals
-            WHERE user_id = ? AND receipt_id = ?
-            """,
-            (user_id, receipt_id),
-        ).fetchall()
-        return {row["matched_receipt_id"] for row in rows}
+        with connection.cursor() as cur:
+            cur.execute(
+                """
+                SELECT matched_receipt_id
+                FROM duplicate_dismissals
+                WHERE COALESCE(owner_uid, user_id) = %s AND receipt_id = %s
+                """,
+                (user_id, receipt_id),
+            )
+            return {row["matched_receipt_id"] for row in cur.fetchall()}
 
     with get_connection() as conn:
-        _ensure_receipt_columns(conn)
-        rows = conn.execute(
-            """
-            SELECT matched_receipt_id
-            FROM duplicate_dismissals
-            WHERE user_id = ? AND receipt_id = ?
-            """,
-            (user_id, receipt_id),
-        ).fetchall()
-        return {row["matched_receipt_id"] for row in rows}
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT matched_receipt_id
+                FROM duplicate_dismissals
+                WHERE COALESCE(owner_uid, user_id) = %s AND receipt_id = %s
+                """,
+                (user_id, receipt_id),
+            )
+            return {row["matched_receipt_id"] for row in cur.fetchall()}
 
 
 def _fetch_match_summary(
-    connection: sqlite3.Connection,
+    connection,
     matched_id: str,
     user_id: str,
-) -> tuple[dict, str | None]:
-    row = connection.execute(
-        """
-        SELECT receipt_id, merchant, receipt_number, receipt_date, currency,
-               currency_symbol, total, created_at, result_json
-        FROM receipts
-        WHERE receipt_id = ? AND user_id = ?
-        """,
-        (matched_id, user_id),
-    ).fetchone()
+) -> tuple[dict, str | None, bool]:
+    with connection.cursor() as cur:
+        cur.execute(
+            """
+            SELECT receipt_id, merchant, receipt_number, receipt_date, currency,
+                   currency_symbol, total, created_at, deleted_at, purge_after,
+                   file_missing, result_json
+            FROM receipts
+            WHERE receipt_id = %s AND COALESCE(owner_uid, user_id) = %s
+            """,
+            (matched_id, user_id),
+        )
+        row = cur.fetchone()
 
     if row is None:
         return (
@@ -387,13 +546,17 @@ def _fetch_match_summary(
                 "currency_symbol": None,
                 "invoice_number": None,
                 "uploaded_at": None,
-                "image_url": f"/api/receipts/{matched_id}/file",
+                "deleted": False,
+                "deleted_at": None,
+                "days_left": None,
+                "image_url": None,
             },
             None,
+            False,
         )
 
     rec_dict = dict(row)
-    parsed_res = json.loads(rec_dict["result_json"]) if rec_dict.get("result_json") else {}
+    parsed_res = _parse_json_value(rec_dict.get("result_json"), {})
     rec_block = parsed_res.get("receipt") or {}
     curr = rec_dict.get("currency") if rec_dict.get("currency") is not None else rec_block.get("currency")
     code, valid = validate_currency_code(curr)
@@ -404,6 +567,9 @@ def _fetch_match_summary(
         if rec_dict.get("currency_symbol") is not None
         else rec_block.get("currency_symbol")
     )
+    is_deleted = bool(rec_dict.get("deleted_at") is not None)
+    file_missing = bool(rec_dict.get("file_missing"))
+    uploaded_str = _format_utc_z(rec_dict.get("created_at"))
 
     return (
         {
@@ -413,10 +579,14 @@ def _fetch_match_summary(
             "currency": code,
             "currency_symbol": symbol,
             "invoice_number": rec_dict.get("receipt_number") or rec_block.get("invoice_number"),
-            "uploaded_at": rec_dict.get("created_at"),
-            "image_url": f"/api/receipts/{matched_id}/file",
+            "uploaded_at": uploaded_str,
+            "deleted": is_deleted,
+            "deleted_at": _format_utc_z(rec_dict.get("deleted_at")) if is_deleted else None,
+            "days_left": _compute_days_left(rec_dict.get("purge_after")) if is_deleted else None,
+            "image_url": None if (is_deleted or file_missing) else f"/api/receipts/{matched_id}/file",
         },
-        rec_dict.get("created_at"),
+        uploaded_str,
+        is_deleted,
     )
 
 
@@ -437,10 +607,9 @@ def _normalize_similarity(raw_similarity, match_type: str) -> float:
 def _build_duplicate_contract(
     result: dict,
     record: dict,
-    connection: sqlite3.Connection,
+    connection,
 ) -> dict:
-    """Build normalized `receipt.duplicate` contract with match summaries and resolution state."""
-    user_id = record.get("user_id")
+    user_id = record.get("owner_uid") or record.get("user_id")
     receipt_id = record.get("receipt_id")
     decision = record.get("duplicate_decision")
     original_id = record.get("duplicate_of")
@@ -469,7 +638,6 @@ def _build_duplicate_contract(
                 "similarity": _normalize_similarity(entry.get("similarity"), match_type),
             })
 
-        # Ensure confirmed duplicate's original_id always has a comparison entry
         if decision == "duplicate" and original_id:
             if not any(c["matched_receipt_id"] == original_id for c in raw_candidates):
                 raw_candidates.append({
@@ -486,16 +654,16 @@ def _build_duplicate_contract(
         if (m_id, m_type) in seen_pairs:
             continue
         seen_pairs.add((m_id, m_type))
-        summary, created_at = _fetch_match_summary(connection, m_id, user_id)
+        summary, created_at, is_deleted = _fetch_match_summary(connection, m_id, user_id)
         matches.append({
             "matched_receipt_id": m_id,
+            "matched_receipt_deleted": is_deleted,
             "match_type": m_type,
             "similarity": cand["similarity"],
             "matched_at": created_at,
             "summary": summary,
         })
 
-    # Earliest uploaded match first
     matches.sort(key=lambda m: (m.get("matched_at") or "9999"))
 
     if decision == "duplicate":
@@ -513,7 +681,7 @@ def _build_duplicate_contract(
         "original_id": original_id,
         "note": record.get("duplicate_note"),
         "decided_by": record.get("duplicate_decided_by"),
-        "decided_at": record.get("duplicate_decided_at"),
+        "decided_at": _format_utc_z(record.get("duplicate_decided_at")),
         "matches": matches,
     }
 
@@ -521,9 +689,8 @@ def _build_duplicate_contract(
 def _hydrate_receipt_record(
     result: dict,
     record: dict,
-    connection: sqlite3.Connection,
+    connection,
 ) -> dict:
-    """Hydrate currency, confirmation audit fields, and duplicate match details cleanly."""
     hydrated = {**result}
     rec = dict(hydrated.get("receipt") or {})
     curr = record.get("currency") if record.get("currency") is not None else rec.get("currency")
@@ -553,21 +720,14 @@ def _hydrate_receipt_record(
         rec.setdefault("detected_currency", record.get("detected_currency"))
         rec.setdefault("detected_currency_symbol", record.get("detected_currency_symbol"))
         rec["currency_confirmed_by"] = record.get("currency_confirmed_by")
-        rec["currency_confirmed_at"] = record.get("currency_confirmed_at")
+        rec["currency_confirmed_at"] = _format_utc_z(record.get("currency_confirmed_at"))
 
     rec["duplicate"] = _build_duplicate_contract(hydrated, record, connection)
     hydrated["receipt"] = rec
 
-    # Hydrate server-side decision workflow fields (with deterministic fallback for legacy rows)
-    raw_reasons_json = record.get("decision_reasons_json")
-    parsed_reasons: list[dict] | None = None
-    if raw_reasons_json:
-        try:
-            loaded = json.loads(raw_reasons_json)
-            if isinstance(loaded, list):
-                parsed_reasons = loaded
-        except (ValueError, TypeError):
-            parsed_reasons = None
+    parsed_reasons = _parse_json_value(record.get("decision_reasons_json"), None)
+    if not isinstance(parsed_reasons, list):
+        parsed_reasons = None
 
     system_decision = record.get("system_decision")
     final_decision = record.get("final_decision")
@@ -627,7 +787,7 @@ def _hydrate_receipt_record(
         "decision_source": decision_source,
         "decision_reasons": parsed_reasons or [],
         "decided_by": decided_by,
-        "decided_at": _format_utc_z(decided_at) or decided_at,
+        "decided_at": _format_utc_z(decided_at),
         "decision_note": record.get("decision_note") or record.get("review_note"),
         "rules_version": rules_version,
         "duplicate_of": duplicate_of,
@@ -642,7 +802,9 @@ def _hydrate_receipt_record(
         raw_rec_date,
         hydrated.get("verification"),
     )
-    checked_at_utc = _format_utc_z(record.get("checked_at") or hydrated.get("checked_at") or record.get("created_at"))
+    checked_at_utc = _format_utc_z(
+        record.get("checked_at") or hydrated.get("checked_at") or record.get("created_at")
+    )
     reviewed_at_utc = _format_utc_z(record.get("reviewed_at"))
     reviewed_by_val = record.get("reviewed_by")
     if decision_source == "user" and reviewed_at_utc is None:
@@ -657,6 +819,17 @@ def _hydrate_receipt_record(
         "reviewed_at": reviewed_at_utc,
         "reviewed_by": reviewed_by_val,
     }
+
+    deleted_at_utc = _format_utc_z(record.get("deleted_at"))
+    purge_after_utc = _format_utc_z(record.get("purge_after"))
+    trash_fields = {
+        "deleted_at": deleted_at_utc,
+        "deleted_by": record.get("deleted_by"),
+        "purge_after": purge_after_utc,
+        "days_left": _compute_days_left(record.get("purge_after")) if deleted_at_utc else None,
+        "file_missing": bool(record.get("file_missing")),
+    }
+
     rec.update({
         k: decision_fields[k]
         for k in (
@@ -675,64 +848,61 @@ def _hydrate_receipt_record(
     rec.update(date_contract)
     hydrated.update(decision_fields)
     hydrated.update(date_contract)
+    hydrated.update(trash_fields)
     hydrated["receipt"] = rec
     return hydrated
 
 
-def get_receipt_by_id(receipt_id: str):
-    """Fetch receipt record by ID regardless of owner (used for explicit 403 vs 404 checks)."""
-    with get_connection() as connection:
-        _ensure_receipt_columns(connection)
-        row = connection.execute(
-            """
-            SELECT *
-            FROM receipts
-            WHERE receipt_id = ?
-            """,
-            (receipt_id,),
-        ).fetchone()
+def _row_to_record(row: dict, connection) -> dict:
+    receipt = dict(row)
+    raw_res = receipt.pop("result_json", None)
+    parsed_res = _parse_json_value(raw_res, None)
+    receipt["owner_uid"] = receipt.get("owner_uid") or receipt.get("user_id")
+    receipt["created_at"] = _format_utc_z(receipt.get("created_at"))
+    receipt["checked_at"] = _format_utc_z(receipt.get("checked_at"))
+    receipt["reviewed_at"] = _format_utc_z(receipt.get("reviewed_at"))
+    receipt["decided_at"] = _format_utc_z(receipt.get("decided_at"))
+    receipt["duplicate_decided_at"] = _format_utc_z(receipt.get("duplicate_decided_at"))
+    receipt["currency_confirmed_at"] = _format_utc_z(receipt.get("currency_confirmed_at"))
+    receipt["paid_at"] = _format_utc_z(receipt.get("paid_at"))
+    receipt["deleted_at"] = _format_utc_z(receipt.get("deleted_at"))
+    receipt["purge_after"] = _format_utc_z(receipt.get("purge_after"))
+    receipt["result"] = (
+        _hydrate_receipt_record(parsed_res, receipt, connection)
+        if parsed_res is not None
+        else None
+    )
+    return receipt
 
+
+def get_receipt_by_id(receipt_id: str) -> dict | None:
+    """Fetch receipt record by ID regardless of owner or deleted state (for explicit 403/404 checks)."""
+    with get_connection() as connection:
+        with connection.cursor() as cur:
+            cur.execute("SELECT * FROM receipts WHERE receipt_id = %s", (receipt_id,))
+            row = cur.fetchone()
         if row is None:
             return None
-
-        receipt = dict(row)
-        raw_result = (
-            json.loads(receipt["result_json"])
-            if receipt["result_json"] else None
-        )
-        receipt["result"] = (
-            _hydrate_receipt_record(raw_result, receipt, connection)
-            if raw_result is not None
-            else None
-        )
-        del receipt["result_json"]
-        return receipt
+        return _row_to_record(row, connection)
 
 
-def get_receipt(receipt_id: str, user_id: str):
+def get_receipt(receipt_id: str, user_id: str, *, include_deleted: bool = False) -> dict | None:
+    """Fetch receipt owned by user_id (excludes soft-deleted receipts unless include_deleted=True)."""
+    deleted_clause = "" if include_deleted else "AND deleted_at IS NULL"
     with get_connection() as connection:
-        _ensure_receipt_columns(connection)
-        row = connection.execute("""
-            SELECT *
-            FROM receipts
-            WHERE receipt_id = ? AND user_id = ?
-        """, (receipt_id, user_id)).fetchone()
-
+        with connection.cursor() as cur:
+            cur.execute(
+                f"""
+                SELECT *
+                FROM receipts
+                WHERE receipt_id = %s AND COALESCE(owner_uid, user_id) = %s {deleted_clause}
+                """,
+                (receipt_id, user_id),
+            )
+            row = cur.fetchone()
         if row is None:
             return None
-
-        receipt = dict(row)
-        raw_result = (
-            json.loads(receipt["result_json"])
-            if receipt["result_json"] else None
-        )
-        receipt["result"] = (
-            _hydrate_receipt_record(raw_result, receipt, connection)
-            if raw_result is not None
-            else None
-        )
-        del receipt["result_json"]
-        return receipt
+        return _row_to_record(row, connection)
 
 
 def update_receipt_review(
@@ -743,17 +913,19 @@ def update_receipt_review(
     reviewed_at: str | None,
     review_note: str | None,
 ):
-    """Persist human review decision without altering automated risk_score or flags."""
+    """Persist human review decision on an active receipt without altering risk score."""
+    rev_dt = _parse_ts(reviewed_at)
     with get_connection() as connection:
-        _ensure_receipt_columns(connection)
-        connection.execute(
-            """
-            UPDATE receipts
-            SET review_status = ?, reviewed_by = ?, reviewed_at = ?, review_note = ?
-            WHERE receipt_id = ? AND user_id = ?
-            """,
-            (review_status, reviewed_by, reviewed_at, review_note, receipt_id, user_id),
-        )
+        with connection.transaction():
+            with connection.cursor() as cur:
+                cur.execute(
+                    """
+                    UPDATE receipts
+                    SET review_status = %s, reviewed_by = %s, reviewed_at = %s, review_note = %s
+                    WHERE receipt_id = %s AND COALESCE(owner_uid, user_id) = %s AND deleted_at IS NULL
+                    """,
+                    (review_status, reviewed_by, rev_dt, review_note, receipt_id, user_id),
+                )
     return get_receipt(receipt_id, user_id)
 
 
@@ -774,75 +946,98 @@ def update_receipt_duplicate_decision(
     decision_source: str | None = None,
     decision_reasons: list[dict] | None = None,
 ):
-    """Persist duplicate resolution decision, dismissals, snapshot, risk, and decision workflow state."""
+    """Persist duplicate resolution decision, dismissals, snapshot, risk, and audit entry."""
     result_json = json.dumps(updated_result, default=str)
     snapshot_json = json.dumps(snapshot, default=str) if snapshot is not None else None
     reasons_json = json.dumps(decision_reasons, default=str) if decision_reasons is not None else None
+    decided_dt = _parse_ts(duplicate_decided_at) or datetime.now(timezone.utc)
 
     with get_connection() as connection:
-        _ensure_receipt_columns(connection)
-        if duplicate_decision == "not_duplicate" and dismissed_ids:
-            for matched_id in dismissed_ids:
-                if not matched_id:
-                    continue
-                for src, tgt in ((receipt_id, matched_id), (matched_id, receipt_id)):
-                    connection.execute(
+        with connection.transaction():
+            with connection.cursor() as cur:
+                if duplicate_decision == "not_duplicate" and dismissed_ids:
+                    for matched_id in dismissed_ids:
+                        if not matched_id:
+                            continue
+                        for src, tgt in ((receipt_id, matched_id), (matched_id, receipt_id)):
+                            cur.execute(
+                                """
+                                INSERT INTO duplicate_dismissals (
+                                    owner_uid, user_id, receipt_id, matched_receipt_id, note, decided_by, decided_at
+                                )
+                                VALUES (%s, %s, %s, %s, %s, %s, %s)
+                                ON CONFLICT (owner_uid, receipt_id, matched_receipt_id)
+                                DO UPDATE SET note = EXCLUDED.note,
+                                              decided_by = EXCLUDED.decided_by,
+                                              decided_at = EXCLUDED.decided_at
+                                """,
+                                (user_id, user_id, src, tgt, duplicate_note, duplicate_decided_by, decided_dt),
+                            )
+                else:
+                    cur.execute(
                         """
-                        INSERT INTO duplicate_dismissals (
-                            user_id, receipt_id, matched_receipt_id, note, decided_by, decided_at
-                        )
-                        VALUES (?, ?, ?, ?, ?, ?)
-                        ON CONFLICT(user_id, receipt_id, matched_receipt_id)
-                        DO UPDATE SET note = excluded.note,
-                                      decided_by = excluded.decided_by,
-                                      decided_at = excluded.decided_at
+                        DELETE FROM duplicate_dismissals
+                        WHERE COALESCE(owner_uid, user_id) = %s AND (receipt_id = %s OR matched_receipt_id = %s)
                         """,
-                        (user_id, src, tgt, duplicate_note, duplicate_decided_by, duplicate_decided_at),
+                        (user_id, receipt_id, receipt_id),
                     )
-        else:
-            connection.execute(
-                "DELETE FROM duplicate_dismissals WHERE user_id = ? AND (receipt_id = ? OR matched_receipt_id = ?)",
-                (user_id, receipt_id, receipt_id),
-            )
 
-        connection.execute(
-            """
-            UPDATE receipts
-            SET duplicate_status = ?,
-                duplicate_decision = ?,
-                duplicate_of = ?,
-                duplicate_note = ?,
-                duplicate_decided_by = ?,
-                duplicate_decided_at = ?,
-                duplicate_snapshot_json = COALESCE(duplicate_snapshot_json, ?),
-                final_decision = COALESCE(?, final_decision),
-                decision_source = COALESCE(?, decision_source),
-                decided_by = CASE WHEN ? IS NOT NULL THEN ? ELSE decided_by END,
-                decided_at = CASE WHEN ? IS NOT NULL THEN ? ELSE decided_at END,
-                decision_reasons_json = COALESCE(?, decision_reasons_json),
-                result_json = ?
-            WHERE receipt_id = ? AND user_id = ?
-            """,
-            (
-                duplicate_status,
-                duplicate_decision,
-                duplicate_of,
-                duplicate_note,
-                duplicate_decided_by,
-                duplicate_decided_at,
-                snapshot_json,
-                final_decision,
-                decision_source,
-                final_decision,
-                duplicate_decided_by,
-                final_decision,
-                duplicate_decided_at,
-                reasons_json,
-                result_json,
-                receipt_id,
-                user_id,
-            ),
-        )
+                cur.execute(
+                    """
+                    UPDATE receipts
+                    SET duplicate_status = %s,
+                        duplicate_decision = %s,
+                        duplicate_of = %s,
+                        duplicate_note = %s,
+                        duplicate_decided_by = %s,
+                        duplicate_decided_at = %s,
+                        duplicate_snapshot_json = COALESCE(duplicate_snapshot_json, %s),
+                        final_decision = COALESCE(%s, final_decision),
+                        decision_source = COALESCE(%s, decision_source),
+                        decided_by = CASE WHEN %s::text IS NOT NULL THEN %s::text ELSE decided_by END,
+                        decided_at = CASE WHEN %s::text IS NOT NULL THEN %s::timestamptz ELSE decided_at END,
+                        decision_reasons_json = COALESCE(%s, decision_reasons_json),
+                        result_json = %s::jsonb
+                    WHERE receipt_id = %s AND COALESCE(owner_uid, user_id) = %s AND deleted_at IS NULL
+                    RETURNING total, currency, merchant, sha256, final_decision
+                    """,
+                    (
+                        duplicate_status,
+                        duplicate_decision,
+                        duplicate_of,
+                        duplicate_note,
+                        duplicate_decided_by,
+                        decided_dt,
+                        snapshot_json,
+                        final_decision,
+                        decision_source,
+                        final_decision,
+                        duplicate_decided_by,
+                        final_decision,
+                        decided_dt,
+                        reasons_json,
+                        result_json,
+                        receipt_id,
+                        user_id,
+                    ),
+                )
+                row_meta = cur.fetchone() or {}
+            risk_score = (updated_result.get("risk") or {}).get("score")
+            write_audit_entry(
+                connection,
+                receipt_id=receipt_id,
+                owner_uid=user_id,
+                actor=user_id,
+                action="DECISION_MANUAL",
+                decision=final_decision or row_meta.get("final_decision"),
+                decision_source="MANUAL",
+                risk_score=risk_score,
+                amount=row_meta.get("total"),
+                currency=row_meta.get("currency"),
+                merchant_name=row_meta.get("merchant"),
+                file_hash_sha256=row_meta.get("sha256"),
+                reason_codes=_extract_reason_codes(decision_reasons),
+            )
     return get_receipt(receipt_id, user_id)
 
 
@@ -859,52 +1054,75 @@ def clear_receipt_duplicate_decision(
     restored_duplicate_of: str | None = None,
     restored_decision_reasons: list[dict] | None = None,
 ):
-    """Undo duplicate resolution decision, remove dismissals, and restore prior checks & risk."""
+    """Undo duplicate resolution decision, remove dismissals, restore prior checks & audit entry."""
     result_json = json.dumps(restored_result, default=str)
     reasons_json = (
         json.dumps(restored_decision_reasons, default=str)
         if restored_decision_reasons is not None
         else None
     )
+    restored_dt = _parse_ts(restored_decided_at)
+
     with get_connection() as connection:
-        _ensure_receipt_columns(connection)
-        connection.execute(
-            "DELETE FROM duplicate_dismissals WHERE user_id = ? AND (receipt_id = ? OR matched_receipt_id = ?)",
-            (user_id, receipt_id, receipt_id),
-        )
-        connection.execute(
-            """
-            UPDATE receipts
-            SET duplicate_status = ?,
-                duplicate_decision = NULL,
-                duplicate_of = ?,
-                duplicate_note = NULL,
-                duplicate_decided_by = NULL,
-                duplicate_decided_at = NULL,
-                duplicate_snapshot_json = NULL,
-                final_decision = COALESCE(?, final_decision),
-                decision_source = COALESCE(?, decision_source),
-                decided_by = CASE WHEN ? IS NOT NULL THEN ? ELSE decided_by END,
-                decided_at = CASE WHEN ? IS NOT NULL THEN ? ELSE decided_at END,
-                decision_reasons_json = COALESCE(?, decision_reasons_json),
-                result_json = ?
-            WHERE receipt_id = ? AND user_id = ?
-            """,
-            (
-                restored_status,
-                restored_duplicate_of,
-                restored_final_decision,
-                restored_decision_source,
-                restored_final_decision,
-                restored_decided_by,
-                restored_final_decision,
-                restored_decided_at,
-                reasons_json,
-                result_json,
-                receipt_id,
-                user_id,
-            ),
-        )
+        with connection.transaction():
+            with connection.cursor() as cur:
+                cur.execute(
+                    """
+                    DELETE FROM duplicate_dismissals
+                    WHERE COALESCE(owner_uid, user_id) = %s AND (receipt_id = %s OR matched_receipt_id = %s)
+                    """,
+                    (user_id, receipt_id, receipt_id),
+                )
+                cur.execute(
+                    """
+                    UPDATE receipts
+                    SET duplicate_status = %s,
+                        duplicate_decision = NULL,
+                        duplicate_of = %s,
+                        duplicate_note = NULL,
+                        duplicate_decided_by = NULL,
+                        duplicate_decided_at = NULL,
+                        duplicate_snapshot_json = NULL,
+                        final_decision = COALESCE(%s, final_decision),
+                        decision_source = COALESCE(%s, decision_source),
+                        decided_by = CASE WHEN %s::text IS NOT NULL THEN %s::text ELSE decided_by END,
+                        decided_at = CASE WHEN %s::text IS NOT NULL THEN %s::timestamptz ELSE decided_at END,
+                        decision_reasons_json = COALESCE(%s, decision_reasons_json),
+                        result_json = %s::jsonb
+                    WHERE receipt_id = %s AND COALESCE(owner_uid, user_id) = %s AND deleted_at IS NULL
+                    RETURNING total, currency, merchant, sha256, final_decision, decision_source
+                    """,
+                    (
+                        restored_status,
+                        restored_duplicate_of,
+                        restored_final_decision,
+                        restored_decision_source,
+                        restored_final_decision,
+                        restored_decided_by,
+                        restored_final_decision,
+                        restored_dt,
+                        reasons_json,
+                        result_json,
+                        receipt_id,
+                        user_id,
+                    ),
+                )
+                row_meta = cur.fetchone() or {}
+            write_audit_entry(
+                connection,
+                receipt_id=receipt_id,
+                owner_uid=user_id,
+                actor=user_id,
+                action="REOPENED",
+                decision=restored_final_decision or row_meta.get("final_decision"),
+                decision_source=restored_decision_source or row_meta.get("decision_source"),
+                risk_score=(restored_result.get("risk") or {}).get("score"),
+                amount=row_meta.get("total"),
+                currency=row_meta.get("currency"),
+                merchant_name=row_meta.get("merchant"),
+                file_hash_sha256=row_meta.get("sha256"),
+                reason_codes=_extract_reason_codes(restored_decision_reasons),
+            )
     return get_receipt(receipt_id, user_id)
 
 
@@ -920,8 +1138,9 @@ def update_receipt_manual_decision(
     spot_check: bool | None = None,
     clear_duplicate_link: bool = False,
 ):
-    """Persist a human override/decision while preserving system_decision and audit snapshot."""
+    """Persist a human decision/reopen while preserving system_decision and writing audit_log."""
     snapshot_json = json.dumps(snapshot, default=str)
+    decided_dt = _parse_ts(decided_at) or datetime.now(timezone.utc)
     review_status = (
         "approved"
         if final_decision == "passed"
@@ -929,143 +1148,181 @@ def update_receipt_manual_decision(
         if final_decision == "rejected"
         else None
     )
+    audit_action = "REOPENED" if final_decision == "needs_review" else "DECISION_MANUAL"
+
     with get_connection() as connection:
-        _ensure_receipt_columns(connection)
-        spot_sql = ", spot_check = ?" if spot_check is not None else ""
-        dup_sql = (
-            ", duplicate_of = NULL, duplicate_decision = NULL, duplicate_status = 'clear'"
-            if clear_duplicate_link
-            else ""
-        )
-        params: list = [
-            final_decision,
-            "user",
-            decided_by,
-            decided_at,
-            note,
-            review_status,
-            decided_by if review_status else None,
-            decided_at if review_status else None,
-            note,
-            snapshot_json,
-        ]
-        if spot_check is not None:
-            params.append(1 if spot_check else 0)
-        params.extend([receipt_id, user_id])
-        connection.execute(
-            f"""
-            UPDATE receipts
-            SET final_decision = ?,
-                decision_source = ?,
-                decided_by = ?,
-                decided_at = ?,
-                decision_note = ?,
-                review_status = ?,
-                reviewed_by = ?,
-                reviewed_at = ?,
-                review_note = ?,
-                decision_snapshot_json = COALESCE(decision_snapshot_json, ?)
-                {spot_sql}
-                {dup_sql}
-            WHERE receipt_id = ? AND user_id = ?
-            """,
-            tuple(params),
-        )
+        with connection.transaction():
+            with connection.cursor() as cur:
+                spot_sql = ", spot_check = %s" if spot_check is not None else ""
+                dup_sql = (
+                    ", duplicate_of = NULL, duplicate_decision = NULL, duplicate_status = 'clear'"
+                    if clear_duplicate_link
+                    else ""
+                )
+                params: list[Any] = [
+                    final_decision,
+                    "user",
+                    decided_by,
+                    decided_dt,
+                    note,
+                    review_status,
+                    decided_by if review_status else None,
+                    decided_dt if review_status else None,
+                    note,
+                    snapshot_json,
+                ]
+                if spot_check is not None:
+                    params.append(bool(spot_check))
+                params.extend([receipt_id, user_id])
+                cur.execute(
+                    f"""
+                    UPDATE receipts
+                    SET final_decision = %s,
+                        decision_source = %s,
+                        decided_by = %s,
+                        decided_at = %s,
+                        decision_note = %s,
+                        review_status = %s,
+                        reviewed_by = %s,
+                        reviewed_at = %s,
+                        review_note = %s,
+                        decision_snapshot_json = COALESCE(decision_snapshot_json, %s)
+                        {spot_sql}
+                        {dup_sql}
+                    WHERE receipt_id = %s AND COALESCE(owner_uid, user_id) = %s AND deleted_at IS NULL
+                    RETURNING total, currency, merchant, sha256, decision_reasons_json, result_json
+                    """,
+                    tuple(params),
+                )
+                row_meta = cur.fetchone() or {}
+            res_obj = _parse_json_value(row_meta.get("result_json"), {})
+            reasons_obj = _parse_json_value(row_meta.get("decision_reasons_json"), [])
+            write_audit_entry(
+                connection,
+                receipt_id=receipt_id,
+                owner_uid=user_id,
+                actor=user_id,
+                action=audit_action,
+                decision=final_decision,
+                decision_source="MANUAL",
+                risk_score=(res_obj.get("risk") or {}).get("score"),
+                amount=row_meta.get("total"),
+                currency=row_meta.get("currency"),
+                merchant_name=row_meta.get("merchant"),
+                file_hash_sha256=row_meta.get("sha256"),
+                reason_codes=_extract_reason_codes(reasons_obj),
+            )
     return get_receipt(receipt_id, user_id)
 
 
 def undo_receipt_manual_decision(receipt_id: str, user_id: str):
-    """Restore decision workflow fields back to pre-override system state."""
+    """Restore decision workflow fields back to pre-override state and write REOPENED audit entry."""
     with get_connection() as connection:
-        _ensure_receipt_columns(connection)
-        row = connection.execute(
-            """
-            SELECT system_decision, decided_at, created_at, decision_snapshot_json
-            FROM receipts
-            WHERE receipt_id = ? AND user_id = ?
-            """,
-            (receipt_id, user_id),
-        ).fetchone()
-        if row is None:
-            return None
+        with connection.transaction():
+            with connection.cursor() as cur:
+                cur.execute(
+                    """
+                    SELECT system_decision, decided_at, created_at, decision_snapshot_json,
+                           total, currency, merchant, sha256, decision_reasons_json, result_json
+                    FROM receipts
+                    WHERE receipt_id = %s AND COALESCE(owner_uid, user_id) = %s AND deleted_at IS NULL
+                    """,
+                    (receipt_id, user_id),
+                )
+                row = cur.fetchone()
+                if row is None:
+                    return None
 
-        snap = None
-        if row["decision_snapshot_json"]:
-            try:
-                snap = json.loads(row["decision_snapshot_json"])
-            except (ValueError, TypeError):
-                snap = None
+                snap = _parse_json_value(row.get("decision_snapshot_json"), None)
+                if isinstance(snap, dict):
+                    restored_final = snap.get("final_decision")
+                    restored_source = snap.get("decision_source") or "system"
+                    restored_by = snap.get("decided_by") or "system"
+                    restored_at = _parse_ts(snap.get("decided_at")) or _parse_ts(row["created_at"])
+                    restored_note = snap.get("decision_note")
+                    restored_spot = bool(snap.get("spot_check"))
+                    restored_rev = snap.get("review_status")
+                    restored_rev_by = snap.get("reviewed_by")
+                    restored_rev_at = _parse_ts(snap.get("reviewed_at"))
+                    restored_rev_note = snap.get("review_note")
+                    restored_dup_of = snap.get("duplicate_of")
+                    restored_dup_dec = snap.get("duplicate_decision")
+                    restored_dup_stat = snap.get("duplicate_status")
+                    cur.execute(
+                        """
+                        UPDATE receipts
+                        SET final_decision = %s,
+                            decision_source = %s,
+                            decided_by = %s,
+                            decided_at = %s,
+                            decision_note = %s,
+                            spot_check = %s,
+                            review_status = %s,
+                            reviewed_by = %s,
+                            reviewed_at = %s,
+                            review_note = %s,
+                            duplicate_of = %s,
+                            duplicate_decision = %s,
+                            duplicate_status = %s,
+                            decision_snapshot_json = NULL
+                        WHERE receipt_id = %s AND COALESCE(owner_uid, user_id) = %s AND deleted_at IS NULL
+                        """,
+                        (
+                            restored_final,
+                            restored_source,
+                            restored_by,
+                            restored_at,
+                            restored_note,
+                            restored_spot,
+                            restored_rev,
+                            restored_rev_by,
+                            restored_rev_at,
+                            restored_rev_note,
+                            restored_dup_of,
+                            restored_dup_dec,
+                            restored_dup_stat,
+                            receipt_id,
+                            user_id,
+                        ),
+                    )
+                else:
+                    sys_dec = row.get("system_decision") or "needs_review"
+                    restored_final = "needs_review" if config.SHADOW_MODE else sys_dec
+                    restored_source = "system"
+                    cur.execute(
+                        """
+                        UPDATE receipts
+                        SET final_decision = %s,
+                            decision_source = 'system',
+                            decided_by = 'system',
+                            decided_at = %s,
+                            decision_note = NULL,
+                            review_status = NULL,
+                            reviewed_by = NULL,
+                            reviewed_at = NULL,
+                            review_note = NULL,
+                            decision_snapshot_json = NULL
+                        WHERE receipt_id = %s AND COALESCE(owner_uid, user_id) = %s AND deleted_at IS NULL
+                        """,
+                        (restored_final, _parse_ts(row["created_at"]), receipt_id, user_id),
+                    )
 
-        if isinstance(snap, dict):
-            restored_final = snap.get("final_decision")
-            restored_source = snap.get("decision_source") or "system"
-            restored_by = snap.get("decided_by") or "system"
-            restored_at = snap.get("decided_at") or row["created_at"]
-            restored_note = snap.get("decision_note")
-            restored_spot = 1 if snap.get("spot_check") else 0
-            restored_rev = snap.get("review_status")
-            restored_rev_by = snap.get("reviewed_by")
-            restored_rev_at = snap.get("reviewed_at")
-            restored_rev_note = snap.get("review_note")
-            restored_dup_of = snap.get("duplicate_of")
-            restored_dup_dec = snap.get("duplicate_decision")
-            restored_dup_stat = snap.get("duplicate_status")
-            connection.execute(
-                """
-                UPDATE receipts
-                SET final_decision = ?,
-                    decision_source = ?,
-                    decided_by = ?,
-                    decided_at = ?,
-                    decision_note = ?,
-                    spot_check = ?,
-                    review_status = ?,
-                    reviewed_by = ?,
-                    reviewed_at = ?,
-                    review_note = ?,
-                    duplicate_of = ?,
-                    duplicate_decision = ?,
-                    duplicate_status = ?,
-                    decision_snapshot_json = NULL
-                WHERE receipt_id = ? AND user_id = ?
-                """,
-                (
-                    restored_final,
-                    restored_source,
-                    restored_by,
-                    restored_at,
-                    restored_note,
-                    restored_spot,
-                    restored_rev,
-                    restored_rev_by,
-                    restored_rev_at,
-                    restored_rev_note,
-                    restored_dup_of,
-                    restored_dup_dec,
-                    restored_dup_stat,
-                    receipt_id,
-                    user_id,
-                ),
-            )
-        else:
-            sys_dec = row["system_decision"] or "needs_review"
-            fallback_final = "needs_review" if config.SHADOW_MODE else sys_dec
-            connection.execute(
-                """
-                UPDATE receipts
-                SET final_decision = ?,
-                    decision_source = 'system',
-                    decided_by = 'system',
-                    decided_at = ?,
-                    decision_note = NULL,
-                    review_status = NULL,
-                    reviewed_by = NULL,
-                    reviewed_at = NULL,
-                    review_note = NULL,
-                    decision_snapshot_json = NULL
-                WHERE receipt_id = ? AND user_id = ?
-                """,
-                (fallback_final, row["created_at"], receipt_id, user_id),
+            res_obj = _parse_json_value(row.get("result_json"), {})
+            reasons_obj = _parse_json_value(row.get("decision_reasons_json"), [])
+            write_audit_entry(
+                connection,
+                receipt_id=receipt_id,
+                owner_uid=user_id,
+                actor=user_id,
+                action="REOPENED",
+                decision=restored_final,
+                decision_source=restored_source,
+                risk_score=(res_obj.get("risk") or {}).get("score"),
+                amount=row.get("total"),
+                currency=row.get("currency"),
+                merchant_name=row.get("merchant"),
+                file_hash_sha256=row.get("sha256"),
+                reason_codes=_extract_reason_codes(reasons_obj),
             )
     return get_receipt(receipt_id, user_id)
 
@@ -1086,40 +1343,59 @@ def update_receipt_currency_and_result(
     """Persist human currency confirmation and updated verification/decision state."""
     result_json = json.dumps(updated_result, default=str)
     reasons_json = json.dumps(decision_reasons, default=str)
+    confirmed_dt = _parse_ts(confirmed_at) or datetime.now(timezone.utc)
     with get_connection() as connection:
-        _ensure_receipt_columns(connection)
-        connection.execute(
-            """
-            UPDATE receipts
-            SET currency = ?,
-                currency_symbol = COALESCE(?, currency_symbol),
-                currency_confidence = 'confirmed',
-                currency_needs_review = 0,
-                currency_confirmed_by = ?,
-                currency_confirmed_at = ?,
-                final_decision = ?,
-                decision_source = ?,
-                decided_by = ?,
-                decided_at = ?,
-                decision_reasons_json = ?,
-                result_json = ?
-            WHERE receipt_id = ? AND user_id = ?
-            """,
-            (
-                currency,
-                currency_symbol,
-                confirmed_by,
-                confirmed_at,
-                final_decision,
-                decision_source,
-                confirmed_by,
-                confirmed_at,
-                reasons_json,
-                result_json,
-                receipt_id,
-                user_id,
-            ),
-        )
+        with connection.transaction():
+            with connection.cursor() as cur:
+                cur.execute(
+                    """
+                    UPDATE receipts
+                    SET currency = %s,
+                        currency_symbol = COALESCE(%s, currency_symbol),
+                        currency_confidence = 'confirmed',
+                        currency_needs_review = FALSE,
+                        currency_confirmed_by = %s,
+                        currency_confirmed_at = %s,
+                        final_decision = %s,
+                        decision_source = %s,
+                        decided_by = %s,
+                        decided_at = %s,
+                        decision_reasons_json = %s,
+                        result_json = %s::jsonb
+                    WHERE receipt_id = %s AND COALESCE(owner_uid, user_id) = %s AND deleted_at IS NULL
+                    RETURNING total, merchant, sha256
+                    """,
+                    (
+                        currency,
+                        currency_symbol,
+                        confirmed_by,
+                        confirmed_dt,
+                        final_decision,
+                        decision_source,
+                        confirmed_by,
+                        confirmed_dt,
+                        reasons_json,
+                        result_json,
+                        receipt_id,
+                        user_id,
+                    ),
+                )
+                row_meta = cur.fetchone() or {}
+            write_audit_entry(
+                connection,
+                receipt_id=receipt_id,
+                owner_uid=user_id,
+                actor=user_id,
+                action="DECISION_MANUAL",
+                decision=final_decision,
+                decision_source="MANUAL",
+                risk_score=(updated_result.get("risk") or {}).get("score"),
+                amount=row_meta.get("total"),
+                currency=currency,
+                merchant_name=row_meta.get("merchant"),
+                file_hash_sha256=row_meta.get("sha256"),
+                reason_codes=_extract_reason_codes(decision_reasons),
+            )
     return get_receipt(receipt_id, user_id)
 
 
@@ -1130,25 +1406,29 @@ def mark_receipt_paid_out(
     paid_by: str,
     paid_at: str,
 ):
-    """Record server-verified payout status on an eligible receipt."""
+    paid_dt = _parse_ts(paid_at) or datetime.now(timezone.utc)
     with get_connection() as connection:
-        _ensure_receipt_columns(connection)
-        connection.execute(
-            """
-            UPDATE receipts
-            SET payout_status = 'paid',
-                paid_by = ?,
-                paid_at = ?
-            WHERE receipt_id = ? AND user_id = ?
-            """,
-            (paid_by, paid_at, receipt_id, user_id),
-        )
+        with connection.transaction():
+            with connection.cursor() as cur:
+                cur.execute(
+                    """
+                    UPDATE receipts
+                    SET payout_status = 'paid',
+                        paid_by = %s,
+                        paid_at = %s
+                    WHERE receipt_id = %s AND COALESCE(owner_uid, user_id) = %s AND deleted_at IS NULL
+                    """,
+                    (paid_by, paid_dt, receipt_id, user_id),
+                )
     return get_receipt(receipt_id, user_id)
 
 
-def _parse_filter_bound(raw_val: str | None, *, is_end: bool = False) -> datetime | str | None:
+def _parse_filter_bound(raw_val: datetime | str | None, *, is_end: bool = False) -> datetime | None:
     if not raw_val:
         return None
+    if isinstance(raw_val, datetime):
+        dt = raw_val if raw_val.tzinfo else raw_val.replace(tzinfo=timezone.utc)
+        return dt.astimezone(timezone.utc)
     text = str(raw_val).strip()
     if not text:
         return None
@@ -1193,7 +1473,6 @@ _FLAG_REASON_LABELS = {
 
 
 def _extract_item_flag_reasons(item: dict) -> list[dict]:
-    """Return normalized flag reason objects ([{reason_key, label, reason, points}]) for a receipt."""
     entries: list[dict] = []
     seen: set[str] = set()
     dup_block = (item.get("receipt") or {}).get("duplicate") or {}
@@ -1296,7 +1575,6 @@ def _matches_filters(
     flag_reason: str | None = None,
     apply_status: bool = True,
 ) -> bool:
-    # Legacy date_field / from / to translation
     eff_rec_from = receipt_date_from
     eff_rec_to = receipt_date_to
     eff_chk_from = checked_from
@@ -1476,6 +1754,47 @@ def _sort_receipt_items(items: list[dict], sort: str = "checked_at") -> list[dic
     return sorted(items, key=lambda it: it.get("checked_at") or it.get("created_at") or "", reverse=True)
 
 
+def _row_to_worklist_item(record_row: dict, connection) -> dict:
+    record = dict(record_row)
+    result_json = record.pop("result_json", None)
+    parsed = _parse_json_value(result_json, {})
+    record["owner_uid"] = record.get("owner_uid") or record.get("user_id")
+    hydrated = _hydrate_receipt_record(parsed, record, connection)
+    rec_block = hydrated.get("receipt") or {}
+    dup_block = rec_block.get("duplicate") or {}
+
+    return {
+        **hydrated,
+        "receipt_id": record["receipt_id"],
+        "merchant": record.get("merchant"),
+        "invoice_number": record.get("receipt_number"),
+        "currency": rec_block.get("currency"),
+        "currency_symbol": rec_block.get("currency_symbol"),
+        "currency_needs_review": bool(rec_block.get("currency_needs_review")),
+        "date": record.get("receipt_date"),
+        "receipt_date": hydrated.get("receipt_date"),
+        "receipt_date_valid": bool(hydrated.get("receipt_date_valid")),
+        "raw_receipt_date": hydrated.get("raw_receipt_date"),
+        "checked_at": hydrated.get("checked_at"),
+        "total": record.get("total"),
+        "total_minor_units": record.get("total_minor_units"),
+        "review_status": record.get("review_status"),
+        "reviewed_by": hydrated.get("reviewed_by"),
+        "reviewed_at": hydrated.get("reviewed_at"),
+        "review_note": record.get("review_note"),
+        "duplicate_of": record.get("duplicate_of"),
+        "duplicate_decision": record.get("duplicate_decision"),
+        "duplicate_status": dup_block.get("status"),
+        "status": record["status"],
+        "created_at": _format_utc_z(record.get("created_at")),
+        "deleted_at": hydrated.get("deleted_at"),
+        "deleted_by": hydrated.get("deleted_by"),
+        "purge_after": hydrated.get("purge_after"),
+        "days_left": hydrated.get("days_left"),
+        "file_missing": bool(record.get("file_missing")),
+    }
+
+
 def query_receipts(
     user_id: str,
     *,
@@ -1498,54 +1817,35 @@ def query_receipts(
     page: int | None = None,
     page_size: int | None = None,
 ) -> dict:
-    """Load, filter, compute tab counts/facets, sort, and optionally paginate user receipts."""
+    """Load, filter, compute tab counts/facets, sort, and optionally paginate active or trashed receipts."""
+    is_deleted_tab = (status or "").strip().lower() == "deleted"
+
     with get_connection() as connection:
-        _ensure_receipt_columns(connection)
-        rows = connection.execute(
-            """
-            SELECT *
-            FROM receipts
-            WHERE user_id = ?
-            ORDER BY created_at DESC
-            """,
-            (user_id,),
-        ).fetchall()
+        with connection.cursor() as cur:
+            cur.execute(
+                """
+                SELECT *
+                FROM receipts
+                WHERE COALESCE(owner_uid, user_id) = %s AND deleted_at IS NULL
+                ORDER BY created_at DESC
+                """,
+                (user_id,),
+            )
+            active_rows = cur.fetchall()
 
-        all_items = []
-        for row in rows:
-            record = dict(row)
-            result_json = record.pop("result_json", None)
-            parsed = json.loads(result_json) if result_json else {}
-            hydrated = _hydrate_receipt_record(parsed, record, connection)
-            rec_block = hydrated.get("receipt") or {}
-            dup_block = rec_block.get("duplicate") or {}
+            cur.execute(
+                """
+                SELECT *
+                FROM receipts
+                WHERE COALESCE(owner_uid, user_id) = %s AND deleted_at IS NOT NULL
+                ORDER BY deleted_at DESC
+                """,
+                (user_id,),
+            )
+            deleted_rows = cur.fetchall()
 
-            item = {
-                **hydrated,
-                "receipt_id": record["receipt_id"],
-                "merchant": record["merchant"],
-                "invoice_number": record["receipt_number"],
-                "currency": rec_block.get("currency"),
-                "currency_symbol": rec_block.get("currency_symbol"),
-                "currency_needs_review": bool(rec_block.get("currency_needs_review")),
-                "date": record["receipt_date"],
-                "receipt_date": hydrated.get("receipt_date"),
-                "receipt_date_valid": bool(hydrated.get("receipt_date_valid")),
-                "raw_receipt_date": hydrated.get("raw_receipt_date"),
-                "checked_at": hydrated.get("checked_at"),
-                "total": record["total"],
-                "total_minor_units": record.get("total_minor_units"),
-                "review_status": record.get("review_status"),
-                "reviewed_by": hydrated.get("reviewed_by"),
-                "reviewed_at": hydrated.get("reviewed_at"),
-                "review_note": record.get("review_note"),
-                "duplicate_of": record.get("duplicate_of"),
-                "duplicate_decision": record.get("duplicate_decision"),
-                "duplicate_status": dup_block.get("status"),
-                "status": record["status"],
-                "created_at": record["created_at"],
-            }
-            all_items.append(item)
+        active_items = [_row_to_worklist_item(r, connection) for r in active_rows]
+        deleted_items = [_row_to_worklist_item(r, connection) for r in deleted_rows] if is_deleted_tab else []
 
     filter_kwargs = dict(
         q=q,
@@ -1564,24 +1864,26 @@ def query_receipts(
         flag_reason=flag_reason,
     )
 
-    base_matched = [it for it in all_items if _matches_filters(it, **filter_kwargs, apply_status=False)]
+    # Counts for normal tabs MUST exclude deleted receipts; deleted count tracks trash separately.
+    base_active = [it for it in active_items if _matches_filters(it, **filter_kwargs, apply_status=False)]
     tab_counts = {
-        "all": len(base_matched),
-        "passed": sum(1 for it in base_matched if (it.get("final_decision") or "needs_review") == "passed"),
-        "needs_review": sum(1 for it in base_matched if (it.get("final_decision") or "needs_review") == "needs_review"),
-        "rejected": sum(1 for it in base_matched if (it.get("final_decision") or "needs_review") == "rejected"),
-        "duplicates": sum(1 for it in base_matched if _is_duplicate_tab_member(it)),
+        "all": len(base_active),
+        "passed": sum(1 for it in base_active if (it.get("final_decision") or "needs_review") == "passed"),
+        "needs_review": sum(1 for it in base_active if (it.get("final_decision") or "needs_review") == "needs_review"),
+        "rejected": sum(1 for it in base_active if (it.get("final_decision") or "needs_review") == "rejected"),
+        "duplicates": sum(1 for it in base_active if _is_duplicate_tab_member(it)),
+        "deleted": len(deleted_rows),
     }
 
     currencies_seen: set[str] = set()
     reviewers_seen: set[str] = set()
     flag_facets: dict[str, dict] = {}
     has_unconfirmed_currency = False
-    for it in all_items:
-        cur = it.get("currency")
-        if cur:
-            currencies_seen.add(cur)
-        if it.get("currency_needs_review") or not cur:
+    for it in active_items:
+        cur_code = it.get("currency")
+        if cur_code:
+            currencies_seen.add(cur_code)
+        if it.get("currency_needs_review") or not cur_code:
             has_unconfirmed_currency = True
         rev = it.get("reviewed_by")
         if rev:
@@ -1592,10 +1894,14 @@ def query_receipts(
                 flag_facets[k] = {"reason_key": k, "label": fl["label"], "count": 0}
             flag_facets[k]["count"] += 1
 
-    matched = [it for it in base_matched if _matches_filters(it, status=status, **filter_kwargs, apply_status=True)]
-    sorted_items = _sort_receipt_items(matched, sort=sort)
-    total = len(sorted_items)
+    if is_deleted_tab:
+        matched_deleted = [it for it in deleted_items if _matches_filters(it, **filter_kwargs, apply_status=False)]
+        sorted_items = sorted(matched_deleted, key=lambda it: it.get("deleted_at") or "", reverse=True)
+    else:
+        matched = [it for it in base_active if _matches_filters(it, status=status, **filter_kwargs, apply_status=True)]
+        sorted_items = _sort_receipt_items(matched, sort=sort)
 
+    total = len(sorted_items)
     if page is not None or page_size is not None:
         eff_page = max(1, int(page or 1))
         eff_size = max(1, min(200, int(page_size or 25)))
@@ -1629,7 +1935,6 @@ def list_receipts(
     date_from: str | None = None,
     date_to: str | None = None,
 ):
-    """Return frontend-ready analysis results for this user with optional sorting and date filtering."""
     return query_receipts(
         user_id,
         sort=sort,
@@ -1640,7 +1945,6 @@ def list_receipts(
 
 
 def _compute_period_stats(items: list[dict]) -> dict:
-    """Compute Dashboard period KPIs and attention metrics without cross-currency summing."""
     passed = 0
     needs_review = 0
     rejected = 0
@@ -1657,7 +1961,7 @@ def _compute_period_stats(items: list[dict]) -> dict:
     unconfirmed_spend_count = 0
     unconfirmed_protected_count = 0
 
-    completed = [it for it in items if it.get("status") == "COMPLETED"]
+    completed = [it for it in items if it.get("status") == "COMPLETED" and not it.get("deleted_at")]
     receipts_checked = len(completed)
 
     for it in completed:
@@ -1709,7 +2013,6 @@ def _compute_period_stats(items: list[dict]) -> dict:
         cur = it.get("currency")
         needs_cur_review = bool(it.get("currency_needs_review")) or not cur
 
-        # Protected value: rejected + duplicate receipts (counted once per receipt per currency)
         if final_dec == "rejected" or is_confirmed_dup or is_unresolved_dup:
             if not needs_cur_review and amt is not None:
                 entry = amount_protected.setdefault(
@@ -1725,7 +2028,6 @@ def _compute_period_stats(items: list[dict]) -> dict:
             elif amt is not None:
                 unconfirmed_protected_count += 1
         else:
-            # Spend by currency: non-rejected, non-duplicate receipts
             if not needs_cur_review and amt is not None:
                 spend = totals_by_currency.setdefault(
                     cur,
@@ -1824,7 +2126,7 @@ def get_stats_timeseries(
     items = [
         it
         for it in query_receipts(user_id, checked_from=date_from, checked_to=date_to)["items"]
-        if it.get("status") == "COMPLETED"
+        if it.get("status") == "COMPLETED" and not it.get("deleted_at")
     ]
 
     def _bucket_date(dt_obj: datetime) -> dt_date:
@@ -1834,7 +2136,6 @@ def get_stats_timeseries(
         return d
 
     buckets_map: dict[str, dict] = {}
-
     from_dt = _parse_filter_bound(date_from, is_end=False)
     to_dt = _parse_filter_bound(date_to, is_end=True)
     if isinstance(from_dt, datetime) and isinstance(to_dt, datetime) and to_dt >= from_dt:
@@ -1843,13 +2144,7 @@ def get_stats_timeseries(
         step = timedelta(days=7 if bucket == "week" else 1)
         while cur <= end:
             key = cur.isoformat()
-            buckets_map[key] = {
-                "date": key,
-                "passed": 0,
-                "needs_review": 0,
-                "rejected": 0,
-                "total": 0,
-            }
+            buckets_map[key] = {"date": key, "passed": 0, "needs_review": 0, "rejected": 0, "total": 0}
             cur += step
 
     for it in items:
@@ -1871,11 +2166,7 @@ def get_stats_timeseries(
         slot["total"] += 1
 
     series = [buckets_map[k] for k in sorted(buckets_map.keys())]
-    return {
-        "bucket": bucket,
-        "group_by": group_by,
-        "series": series,
-    }
+    return {"bucket": bucket, "group_by": group_by, "series": series}
 
 
 def get_stats_flag_reasons(
@@ -1887,20 +2178,15 @@ def get_stats_flag_reasons(
     items = [
         it
         for it in query_receipts(user_id, checked_from=date_from, checked_to=date_to)["items"]
-        if it.get("status") == "COMPLETED"
+        if it.get("status") == "COMPLETED" and not it.get("deleted_at")
     ]
     counts: dict[str, dict] = {}
     for it in items:
         for entry in _extract_item_flag_reasons(it):
             key = entry["reason_key"]
             if key not in counts:
-                counts[key] = {
-                    "reason_key": key,
-                    "label": entry["label"],
-                    "count": 0,
-                }
+                counts[key] = {"reason_key": key, "label": entry["label"], "count": 0}
             counts[key]["count"] += 1
-
     return sorted(counts.values(), key=lambda x: (-x["count"], x["label"]))
 
 
@@ -1910,41 +2196,38 @@ def find_exact_duplicate(
     *,
     exclude_receipt_id: str | None = None,
     exclude_ids: set[str] | None = None,
-):
+) -> dict | None:
+    """Return matching receipt_id and deleted_at across both active and trashed receipts."""
     excluded = set(exclude_ids or set())
     if exclude_receipt_id:
         excluded.add(exclude_receipt_id)
 
     exclude_clause = ""
-    params: list[str] = [sha256, user_id]
+    params: list = [sha256, user_id]
     if excluded:
-        placeholders = ", ".join("?" for _ in excluded)
+        placeholders = ", ".join("%s" for _ in excluded)
         exclude_clause = f"AND receipt_id NOT IN ({placeholders})"
         params.extend(excluded)
 
     with get_connection() as connection:
-        row = connection.execute(
-            f"""
-            SELECT receipt_id
-            FROM receipts
-            WHERE sha256 = ? AND user_id = ? {exclude_clause}
-            ORDER BY created_at ASC
-            LIMIT 1
-            """,
-            tuple(params),
-        ).fetchone()
+        with connection.cursor() as cur:
+            cur.execute(
+                f"""
+                SELECT receipt_id, deleted_at
+                FROM receipts
+                WHERE sha256 = %s AND COALESCE(owner_uid, user_id) = %s {exclude_clause}
+                ORDER BY created_at ASC
+                LIMIT 1
+                """,
+                tuple(params),
+            )
+            row = cur.fetchone()
+    return dict(row) if row else None
 
-    return row["receipt_id"] if row else None
 
-
-def get_dashboard_stats(user_id: str):
-    """
-    Count completed receipts by decision state, risk level, overrides, and duplicates.
-    Confirmed duplicates are counted under confirmed_duplicates and rejected_as_duplicate,
-    and excluded from checked/passed/payout totals.
-    """
+def get_dashboard_stats(user_id: str) -> dict:
+    """Count active completed receipts by decision state, risk level, overrides, and duplicates."""
     receipts = list_receipts(user_id)
-
     counts = {
         "checked": 0,
         "low_risk": 0,
@@ -1962,27 +2245,23 @@ def get_dashboard_stats(user_id: str):
     }
 
     for item in receipts:
-        if item.get("status") != "COMPLETED":
+        if item.get("status") != "COMPLETED" or item.get("deleted_at"):
             continue
 
-        dup_block = (item.get("receipt") or {}).get("duplicate") or {}
-        dup_status = dup_block.get("status") or item.get("duplicate_status")
-        is_confirmed_duplicate = (
-            item.get("duplicate_decision") == "duplicate"
-            or bool(item.get("duplicate_of"))
-            or dup_status == "duplicate"
-        )
-        final_dec = item.get("final_decision") or "needs_review"
         sys_dec = item.get("system_decision")
+        final_dec = item.get("final_decision") or "needs_review"
         dec_source = item.get("decision_source") or "system"
+        is_confirmed_dup = _is_confirmed_duplicate(item)
+        dup_status = ((item.get("receipt") or {}).get("duplicate") or {}).get("status")
 
         if dec_source == "user" and sys_dec and final_dec != sys_dec:
             counts["overridden"] += 1
 
-        if is_confirmed_duplicate:
+        if is_confirmed_dup:
             counts["confirmed_duplicates"] += 1
             if final_dec == "rejected":
                 counts["rejected"] += 1
+                counts["high_risk"] += 1
                 counts["rejected_as_duplicate"] += 1
             continue
 
@@ -2004,46 +2283,283 @@ def get_dashboard_stats(user_id: str):
 
     return counts
 
-def delete_receipt(receipt_id: str, user_id: str) -> dict | None:
-    """Delete a receipt owned by user_id, clean up dismissal/reference rows, and return deleted metadata."""
-    with get_connection() as connection:
-        _ensure_receipt_columns(connection)
-        row = connection.execute(
-            """
-            SELECT receipt_id, user_id, stored_filename, original_filename
-            FROM receipts
-            WHERE receipt_id = ? AND user_id = ?
-            """,
-            (receipt_id, user_id),
-        ).fetchone()
 
+def soft_delete_receipt(
+    receipt_id: str,
+    user_id: str,
+    *,
+    retention_days: int | None = None,
+) -> dict | None:
+    """Move an active owned receipt into trash (30-day recoverable delete) and append DELETED audit entry."""
+    days = max(1, int(retention_days if retention_days is not None else config.TRASH_RETENTION_DAYS))
+    now_dt = datetime.now(timezone.utc)
+    purge_dt = now_dt + timedelta(days=days)
+
+    with get_connection() as connection:
+        with connection.transaction():
+            with connection.cursor() as cur:
+                cur.execute(
+                    """
+                    UPDATE receipts
+                    SET deleted_at = %s,
+                        deleted_by = %s,
+                        purge_after = %s
+                    WHERE receipt_id = %s AND COALESCE(owner_uid, user_id) = %s AND deleted_at IS NULL
+                    RETURNING receipt_id, owner_uid, total, currency, merchant, sha256,
+                              final_decision, decision_source, decision_reasons_json, result_json
+                    """,
+                    (now_dt, user_id, purge_dt, receipt_id, user_id),
+                )
+                row = cur.fetchone()
+                if row is None:
+                    return None
+
+            res_obj = _parse_json_value(row.get("result_json"), {})
+            reasons_obj = _parse_json_value(row.get("decision_reasons_json"), [])
+            write_audit_entry(
+                connection,
+                receipt_id=receipt_id,
+                owner_uid=user_id,
+                actor=user_id,
+                action="DELETED",
+                decision=row.get("final_decision"),
+                decision_source=row.get("decision_source"),
+                risk_score=(res_obj.get("risk") or {}).get("score"),
+                amount=row.get("total"),
+                currency=row.get("currency"),
+                merchant_name=row.get("merchant"),
+                file_hash_sha256=row.get("sha256"),
+                reason_codes=_extract_reason_codes(reasons_obj),
+            )
+
+    return {
+        "deleted": True,
+        "receipt_id": receipt_id,
+        "deleted_at": _format_utc_z(now_dt),
+        "purge_after": _format_utc_z(purge_dt),
+    }
+
+
+def restore_receipt(receipt_id: str, user_id: str) -> dict | None:
+    """Restore a trashed owned receipt back to active state and append RESTORED audit entry."""
+    with get_connection() as connection:
+        with connection.transaction():
+            with connection.cursor() as cur:
+                cur.execute(
+                    """
+                    UPDATE receipts
+                    SET deleted_at = NULL,
+                        deleted_by = NULL,
+                        purge_after = NULL
+                    WHERE receipt_id = %s AND COALESCE(owner_uid, user_id) = %s AND deleted_at IS NOT NULL
+                    RETURNING receipt_id, owner_uid, total, currency, merchant, sha256,
+                              final_decision, decision_source, decision_reasons_json, result_json
+                    """,
+                    (receipt_id, user_id),
+                )
+                row = cur.fetchone()
+                if row is None:
+                    return None
+
+            res_obj = _parse_json_value(row.get("result_json"), {})
+            reasons_obj = _parse_json_value(row.get("decision_reasons_json"), [])
+            write_audit_entry(
+                connection,
+                receipt_id=receipt_id,
+                owner_uid=user_id,
+                actor=user_id,
+                action="RESTORED",
+                decision=row.get("final_decision"),
+                decision_source=row.get("decision_source"),
+                risk_score=(res_obj.get("risk") or {}).get("score"),
+                amount=row.get("total"),
+                currency=row.get("currency"),
+                merchant_name=row.get("merchant"),
+                file_hash_sha256=row.get("sha256"),
+                reason_codes=_extract_reason_codes(reasons_obj),
+            )
+    return get_receipt(receipt_id, user_id)
+
+
+def _hard_delete_row_and_audit(
+    connection,
+    row: dict,
+    *,
+    actor: str,
+    action: str,
+) -> bool:
+    """Delete dismissal/duplicate links and the receipt row, then append a permanent/purge audit entry."""
+    receipt_id = row["receipt_id"]
+    owner_uid = row.get("owner_uid") or row.get("user_id")
+    res_obj = _parse_json_value(row.get("result_json"), {})
+    reasons_obj = _parse_json_value(row.get("decision_reasons_json"), [])
+
+    with connection.transaction():
+        with connection.cursor() as cur:
+            cur.execute(
+                """
+                DELETE FROM receipts
+                WHERE receipt_id = %s AND COALESCE(owner_uid, user_id) = %s AND deleted_at IS NOT NULL
+                """,
+                (receipt_id, owner_uid),
+            )
+            if cur.rowcount == 0:
+                return False
+
+            cur.execute(
+                """
+                DELETE FROM duplicate_dismissals
+                WHERE COALESCE(owner_uid, user_id) = %s AND (receipt_id = %s OR matched_receipt_id = %s)
+                """,
+                (owner_uid, receipt_id, receipt_id),
+            )
+            cur.execute(
+                """
+                UPDATE receipts
+                SET duplicate_of = NULL,
+                    duplicate_decision = CASE WHEN duplicate_of = %s THEN NULL ELSE duplicate_decision END,
+                    duplicate_status = CASE WHEN duplicate_of = %s THEN 'clear' ELSE duplicate_status END
+                WHERE COALESCE(owner_uid, user_id) = %s AND duplicate_of = %s
+                """,
+                (receipt_id, receipt_id, owner_uid, receipt_id),
+            )
+
+        write_audit_entry(
+            connection,
+            receipt_id=receipt_id,
+            owner_uid=owner_uid,
+            actor=actor,
+            action=action,
+            decision=row.get("final_decision"),
+            decision_source=row.get("decision_source"),
+            risk_score=(res_obj.get("risk") or {}).get("score"),
+            amount=row.get("total"),
+            currency=row.get("currency"),
+            merchant_name=row.get("merchant"),
+            file_hash_sha256=row.get("sha256"),
+            reason_codes=_extract_reason_codes(reasons_obj),
+        )
+    return True
+
+
+def permanent_delete_receipt(receipt_id: str, user_id: str) -> dict | None:
+    """
+    Permanently delete a receipt that is already in trash.
+    Removes the Supabase Storage object FIRST; only then deletes the Postgres row + writes PERMANENTLY_DELETED.
+    """
+    with get_connection() as connection:
+        with connection.cursor() as cur:
+            cur.execute(
+                """
+                SELECT *
+                FROM receipts
+                WHERE receipt_id = %s AND COALESCE(owner_uid, user_id) = %s
+                """,
+                (receipt_id, user_id),
+            )
+            row = cur.fetchone()
         if row is None:
             return None
+        if row.get("deleted_at") is None:
+            return {"not_in_trash": True}
 
-        connection.execute(
-            """
-            DELETE FROM duplicate_dismissals
-            WHERE user_id = ? AND (receipt_id = ? OR matched_receipt_id = ?)
-            """,
-            (user_id, receipt_id, receipt_id),
-        )
-        connection.execute(
-            """
-            UPDATE receipts
-            SET duplicate_of = NULL,
-                duplicate_decision = CASE WHEN duplicate_of = ? THEN NULL ELSE duplicate_decision END,
-                duplicate_status = CASE WHEN duplicate_of = ? THEN 'clear' ELSE duplicate_status END
-            WHERE user_id = ? AND duplicate_of = ?
-            """,
-            (receipt_id, receipt_id, user_id, receipt_id),
-        )
-        connection.execute(
-            """
-            DELETE FROM receipts
-            WHERE receipt_id = ? AND user_id = ?
-            """,
-            (receipt_id, user_id),
-        )
-        connection.commit()
+        stored_key = row.get("stored_filename") or ""
+        if stored_key and not bool(row.get("file_missing")):
+            delete_receipt_bytes(stored_key)
 
-    return dict(row)
+        deleted_ok = _hard_delete_row_and_audit(
+            connection,
+            dict(row),
+            actor=user_id,
+            action="PERMANENTLY_DELETED",
+        )
+        if not deleted_ok:
+            return None
+
+    return {"deleted": True, "permanent": True, "receipt_id": receipt_id}
+
+
+def purge_expired(batch_size: int = 50) -> dict:
+    """
+    Purge expired trashed receipts (purge_after < now) in batches of up to 50.
+    Uses a Postgres session advisory lock to stay idempotent across reloads/workers.
+    Deletes the storage object first; if storage fails, preserves the DB row for retry.
+    """
+    purged = 0
+    failed = 0
+    skipped_lock = False
+
+    try:
+        with get_connection() as connection:
+            with connection.cursor() as cur:
+                cur.execute("SELECT pg_try_advisory_lock(%s) AS locked", (_PURGE_ADVISORY_LOCK_KEY,))
+                locked = bool((cur.fetchone() or {}).get("locked"))
+                if not locked:
+                    return {"purged": 0, "failed": 0, "skipped": True}
+
+            try:
+                with connection.cursor() as cur:
+                    cur.execute(
+                        """
+                        SELECT *
+                        FROM receipts
+                        WHERE deleted_at IS NOT NULL
+                          AND purge_after IS NOT NULL
+                          AND purge_after < NOW()
+                        ORDER BY purge_after ASC
+                        LIMIT %s
+                        """,
+                        (int(batch_size),),
+                    )
+                    rows = cur.fetchall()
+
+                for row in rows:
+                    row_dict = dict(row)
+                    rid = row_dict["receipt_id"]
+                    stored_key = row_dict.get("stored_filename") or ""
+                    try:
+                        if stored_key and not bool(row_dict.get("file_missing")):
+                            delete_receipt_bytes(stored_key)
+                    except StorageUnavailableError as exc:
+                        failed += 1
+                        logger.warning(
+                            "purge_expired: storage deletion failed for receipt_id=%s (%s); keeping DB row for retry",
+                            rid,
+                            exc,
+                        )
+                        continue
+                    except Exception as exc:
+                        failed += 1
+                        logger.warning(
+                            "purge_expired: unexpected storage error for receipt_id=%s (%s); keeping DB row for retry",
+                            rid,
+                            type(exc).__name__,
+                        )
+                        continue
+
+                    try:
+                        if _hard_delete_row_and_audit(
+                            connection,
+                            row_dict,
+                            actor="system",
+                            action="PURGED",
+                        ):
+                            purged += 1
+                    except Exception as exc:
+                        failed += 1
+                        logger.warning(
+                            "purge_expired: failed deleting Postgres row receipt_id=%s (%s)",
+                            rid,
+                            type(exc).__name__,
+                        )
+            finally:
+                try:
+                    with connection.cursor() as cur:
+                        cur.execute("SELECT pg_advisory_unlock(%s)", (_PURGE_ADVISORY_LOCK_KEY,))
+                except Exception:
+                    pass
+    except Exception as exc:
+        logger.warning("purge_expired run aborted: %s", type(exc).__name__)
+        return {"purged": purged, "failed": failed + 1, "skipped": skipped_lock}
+
+    return {"purged": purged, "failed": failed, "skipped": skipped_lock}

@@ -1,6 +1,11 @@
-"""Central configuration for verification, risk scoring, and automatic decision workflow."""
+"""Central configuration for storage, verification, risk scoring, retention, and decisions."""
 
 import os
+from pathlib import Path
+from dotenv import load_dotenv
+
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+load_dotenv(PROJECT_ROOT / ".env")
 
 
 def _env_bool(name: str, default: bool = False) -> bool:
@@ -29,6 +34,14 @@ def _env_int(name: str, default: int) -> int:
     except ValueError:
         return default
 
+
+# Supabase / Storage / Retention configuration (never expose service-role key or DB URL to clients)
+SUPABASE_URL: str = os.getenv("SUPABASE_URL", "").strip()
+SUPABASE_SERVICE_ROLE_KEY: str = os.getenv("SUPABASE_SERVICE_ROLE_KEY", "").strip()
+SUPABASE_DB_URL: str = os.getenv("SUPABASE_DB_URL", "").strip()
+SUPABASE_BUCKET: str = os.getenv("SUPABASE_BUCKET", "receipts").strip() or "receipts"
+TRASH_RETENTION_DAYS: int = max(1, _env_int("TRASH_RETENTION_DAYS", 30))
+SIGNED_URL_TTL_SECONDS: int = max(60, _env_int("SIGNED_URL_TTL_SECONDS", 300))
 
 RULES_VERSION: str = os.getenv("DECISION_RULES_VERSION", "2026.12.1")
 SHADOW_MODE: bool = _env_bool("SHADOW_MODE", False)
