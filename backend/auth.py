@@ -1,6 +1,10 @@
 
+import logging
 import os
 from pathlib import Path
+import threading
+
+logger = logging.getLogger("receiptshield.auth")
 
 import firebase_admin
 from firebase_admin import auth
@@ -10,45 +14,55 @@ from firebase_admin.exceptions import FirebaseError
 from fastapi import HTTPException, Request
 from starlette.concurrency import run_in_threadpool
 
+_FIREBASE_APP_LOCK = threading.Lock()
+
 
 def get_firebase_app():
-    """Initialize Firebase Admin once and reuse the app."""
+    """Initialize Firebase Admin once (thread-safe) and reuse the app."""
 
     try:
         return firebase_admin.get_app()
     except ValueError:
         pass
 
-    service_account_path = os.getenv("FIREBASE_SERVICE_ACCOUNT_PATH")
-    project_id = os.getenv("FIREBASE_PROJECT_ID")
+    with _FIREBASE_APP_LOCK:
+        try:
+            return firebase_admin.get_app()
+        except ValueError:
+            pass
 
-    options = {}
-    if project_id:
-        options["projectId"] = project_id
+        service_account_path = os.getenv("FIREBASE_SERVICE_ACCOUNT_PATH")
+        project_id = os.getenv("FIREBASE_PROJECT_ID")
 
-    if service_account_path:
-        path = Path(service_account_path)
+        options = {}
+        if project_id:
+            options["projectId"] = project_id
 
-        if not path.is_file():
-            raise HTTPException(
-                status_code=503,
-                detail="Firebase service-account credentials are not configured."
+        if service_account_path:
+            path = Path(service_account_path)
+
+            if not path.is_file():
+                logger.error("FIREBASE_SERVICE_ACCOUNT_PATH file does not exist")
+                raise HTTPException(
+                    status_code=503,
+                    detail="Firebase service-account credentials are not configured.",
+                )
+
+            credential = credentials.Certificate(str(path))
+            return firebase_admin.initialize_app(
+                credential,
+                options=options or None,
             )
 
-        credential = credentials.Certificate(str(path))
-        return firebase_admin.initialize_app(
-            credential,
-            options=options or None
-        )
-
-    # Supports Application Default Credentials in deployed environments.
-    try:
-        return firebase_admin.initialize_app(options=options or None)
-    except Exception:
-        raise HTTPException(
-            status_code=503,
-            detail="Firebase Admin authentication is not configured."
-        )
+        # Supports Application Default Credentials in deployed environments.
+        try:
+            return firebase_admin.initialize_app(options=options or None)
+        except Exception:
+            logger.exception("Firebase Admin initialization failed")
+            raise HTTPException(
+                status_code=503,
+                detail="Firebase Admin authentication is not configured.",
+            )
 
 
 def verify_token(token: str) -> dict:
@@ -77,6 +91,7 @@ def verify_token(token: str) -> dict:
         )
 
     except FirebaseError:
+        logger.exception("Firebase token verification failed with FirebaseError")
         raise HTTPException(
             status_code=503,
             detail="Authentication service is temporarily unavailable."

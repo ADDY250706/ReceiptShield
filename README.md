@@ -154,11 +154,12 @@ flowchart TD
   Backend API              Python, FastAPI
   OCR                      PaddleOCR
   Image processing         OpenCV
-  Data storage             SQLite for the prototype
+  Data storage             Supabase Postgres (direct connection, RLS enabled) & Supabase Storage (private bucket)
+  Authentication           Firebase Authentication
   Data validation          Python / Pydantic
   Duplicate fingerprints   SHA-256, perceptual hashing
   ML utilities             scikit-learn where appropriate
-  Reports                  PDF generation library
+  Reports                  In-memory PDF generation (`reportlab`), short-lived signed URLs
 
 Update this table to reflect the actual implementation and versions
 selected by the team.
@@ -188,13 +189,20 @@ implementation evolves.
 ReceiptShield/
 ├── backend/
 │   ├── main.py
+│   ├── config.py
+│   ├── auth.py
 │   ├── database.py
+│   ├── storage.py
 │   ├── models.py
 │   ├── upload.py
 │   ├── verification.py
 │   ├── duplicate_detector.py
 │   ├── risk_engine.py
 │   ├── report_generator.py
+│   ├── migrations/
+│   │   └── 001_init.sql
+│   ├── scripts/
+│   │   └── migrate_local_to_supabase.py
 │   └── requirements.txt
 ├── ai_engine/
 │   ├── image_preprocessing.py
@@ -209,13 +217,10 @@ ReceiptShield/
 │   │   ├── services/
 │   │   └── App.jsx
 │   └── package.json
-├── storage/
-│   ├── originals/
-│   └── processed/
-├── test_data/
-│   ├── genuine/
-│   ├── manipulated/
-│   └── duplicates/
+├── scripts/
+│   └── test_all.sh
+├── docs/
+│   └── regression-checklist.md
 ├── README.md
 └── PROJECT_SPEC.md
 ```
@@ -306,15 +311,22 @@ Activate the environment:
 source .venv/bin/activate
 ```
 
-Install dependencies and start the API:
+Install dependencies and start the API from the repository root:
 
 ``` bash
-pip install -r requirements.txt
-uvicorn main:app --reload
+pip install -r backend/requirements.txt
+uvicorn backend.main:app --host 127.0.0.1 --port 8000
 ```
 
-If the backend entry point or dependency file has a different name,
-update these commands accordingly.
+Configure root `.env` using `.env.example` before running:
+- `SUPABASE_URL`, `SUPABASE_SERVICE_ROLE_KEY`, `SUPABASE_DB_URL` (`sslmode=require`), `SUPABASE_BUCKET` (default `receipts`), `TRASH_RETENTION_DAYS` (default `30`), optional `SIGNED_URL_TTL_SECONDS` (default `300`), and optional `MIGRATION_OWNER_UID` (for legacy migration when an explicit single owner UID is supplied).
+- Apply `backend/migrations/001_init.sql` to Supabase Postgres before first run (or let `database.initialize_db()` apply it idempotently).
+- Back up local SQLite/files first, run `MIGRATION_DRY_RUN=1 python backend/scripts/migrate_local_to_supabase.py`, review the report, then run without dry-run.
+
+#### Soft Delete, Storage & Audit Retention
+- **Private Storage:** Original receipt bytes are stored unchanged at `originals/{firebase_uid}/{receipt_id}.{ext}` in a private Supabase bucket and served only via short-lived signed URLs after Firebase token & `owner_uid` verification. OCR uses transient temp files deleted in a `finally` block; PDF reports are generated in memory.
+- **30-Day Recoverable Delete:** `DELETE /api/receipts/{id}` sets `deleted_at`, `deleted_by`, and `purge_after` (`TRASH_RETENTION_DAYS`). Active endpoints exclude trashed receipts; duplicates still match trashed receipts (`matched_receipt_deleted=true`). `POST /api/receipts/{id}/restore` restores while in trash; `DELETE /api/receipts/{id}/permanent` removes the storage object first and only deletes the Postgres row if storage removal succeeds. A single-instance daily `APScheduler` job (plus app startup and `status=deleted` queries) runs `purge_expired()`.
+- **Append-Only Audit Log & Retention:** `audit_log` has no foreign key to `receipts` and is protected by Postgres trigger `trg_audit_log_append_only` (`BEFORE UPDATE OR DELETE` raises an exception), so `UPLOADED`, `DECISION_AUTO`, `DECISION_MANUAL`, `REOPENED`, `DELETED`, `RESTORED`, `PURGED`, `PERMANENTLY_DELETED`, and `IMPORTED` events survive receipt purge. Audit entries store metadata and reason codes only (no raw receipt images, OCR text, bank/card digits, or GSTINs); retain entries per your organization's financial compliance window (typically 1-7 years) and prune only via privileged database maintenance outside the application API.
 
 ### Frontend
 

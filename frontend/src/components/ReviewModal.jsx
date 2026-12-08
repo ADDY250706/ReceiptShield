@@ -5,6 +5,7 @@ export default function ReviewModal({
   open,
   merchantLabel,
   submitting = false,
+  errorMessage = '',
   onClose,
   onSubmit,
 }) {
@@ -12,9 +13,14 @@ export default function ReviewModal({
   const [note, setNote] = useState('');
 
   useEffect(() => {
+    if (open) {
+      setDecision('approved');
+      setNote('');
+    }
+  }, [open]);
+
+  useEffect(() => {
     if (!open) return undefined;
-    setDecision('approved');
-    setNote('');
 
     function handleEscape(e) {
       if (e.key === 'Escape' && !submitting) {
@@ -119,6 +125,15 @@ export default function ReviewModal({
               className="mt-1.5 rs-input resize-none"
             />
           </div>
+
+          {errorMessage && (
+            <p
+              role="alert"
+              className="rounded-[10px] bg-[var(--danger-bg)] px-3 py-2 text-[13px] font-medium text-[var(--danger-text)]"
+            >
+              {errorMessage}
+            </p>
+          )}
 
           <p className="text-[12px] text-muted">
             Automated risk score and original flags are preserved in the audit log.

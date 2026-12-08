@@ -5,8 +5,10 @@ import LoginPage from './pages/LoginPage';
 import UploadPage from './pages/UploadPage';
 import ResultPage from './pages/ResultPage';
 import DashboardPage from './pages/DashboardPage';
+import ReceiptsPage from './pages/ReceiptsPage';
 import FlaggedPage from './pages/FlaggedPage';
 import ReportsPage from './pages/ReportsPage';
+import RecentlyDeletedPage from './pages/RecentlyDeletedPage';
 import SettingsPage from './pages/SettingsPage';
 import PrivacyPage from './pages/PrivacyPage';
 import TermsPage from './pages/TermsPage';
@@ -22,7 +24,7 @@ export default function App() {
         path="/dashboard"
         element={
           <ProtectedRoute>
-            <DashboardPage view="dashboard" />
+            <DashboardPage />
           </ProtectedRoute>
         }
       />
@@ -38,7 +40,7 @@ export default function App() {
         path="/receipts"
         element={
           <ProtectedRoute>
-            <DashboardPage view="receipts" />
+            <ReceiptsPage />
           </ProtectedRoute>
         }
       />
@@ -63,6 +65,14 @@ export default function App() {
         element={
           <ProtectedRoute>
             <ReportsPage />
+          </ProtectedRoute>
+        }
+      />
+      <Route
+        path="/deleted"
+        element={
+          <ProtectedRoute>
+            <RecentlyDeletedPage />
           </ProtectedRoute>
         }
       />

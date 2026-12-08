@@ -46,7 +46,7 @@ html.dark {
   --border: #2B2440;
   --soft: #241D36;
   --primary: #7C3AED;
-  --primary-hover: #8B5CF6;
+  --primary-hover: #6D28D9;
   --secondary: #8B5CF6;
   --accent: #A855F7;
   --primary-text: #FFFFFF;
@@ -255,6 +255,17 @@ html.dark {
     opacity: 0.55;
     cursor: not-allowed;
   }
+}
+
+dialog:modal {
+  overscroll-behavior: contain;
+}
+
+dialog::backdrop {
+  overflow: hidden;
+  overscroll-behavior: contain;
+  background-color: rgba(16, 13, 25, 0.56);
+  backdrop-filter: blur(2px);
 }
 
 @media (prefers-reduced-motion: reduce) {

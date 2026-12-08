@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, Union
 import numpy as np
 
-from .image_preprocessing import process_receipt
+from .image_preprocessing import process_receipt, warmup_ai_engine
 from .receipt_parser import parse_receipt
 from .tampering_detector import analyze_tampering
 
@@ -53,6 +53,7 @@ def analyze_receipt(
 __all__ = [
     "analyze_receipt",
     "process_receipt",
+    "warmup_ai_engine",
     "parse_receipt",
     "analyze_tampering",
 ]

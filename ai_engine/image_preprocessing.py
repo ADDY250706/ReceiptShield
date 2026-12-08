@@ -123,6 +123,7 @@ Rules:
 - Do NOT wrap the response in markdown fences or add extra commentary.
 """
 
+
 ImageInput = Union[str, Path, bytes, bytearray, np.ndarray]
 
 
@@ -250,6 +251,30 @@ def extract_json_object(raw_text: str) -> dict[str, Any]:
         raise ValueError(f"Gemini returned invalid JSON:\n{raw_text}")
 
 
+def warmup_ai_engine() -> dict[str, Any]:
+    """Warm up the Gemini client, OpenCV kernels, and tampering detector at app startup."""
+    timings: dict[str, Any] = {}
+    t0 = time.perf_counter()
+    try:
+        get_gemini_client()
+        timings["gemini_client_ready"] = True
+    except Exception as exc:
+        timings["gemini_client_ready"] = False
+        timings["gemini_error"] = type(exc).__name__
+
+    try:
+        dummy = np.zeros((128, 128, 3), dtype=np.uint8)
+        _prepare_vision_jpeg(dummy)
+        analyze_tampering(dummy)
+        timings["opencv_ready"] = True
+    except Exception as exc:
+        timings["opencv_ready"] = False
+        timings["opencv_error"] = type(exc).__name__
+
+    timings["warmup_ms"] = round((time.perf_counter() - t0) * 1000, 1)
+    return timings
+
+
 def get_gemini_client() -> genai.Client:
     global _CACHED_CLIENT
     if _CACHED_CLIENT is not None:
@@ -375,11 +400,12 @@ def process_receipt(
         preprocessed = preprocess_for_ocr(original)
         cv2.imwrite("preprocessed_preview.jpg", preprocessed)
     vision_jpeg = _prepare_vision_jpeg(original)
+    prep_ms = round((time.perf_counter() - t_prep0) * 1000, 1)
     _emit(
         "preprocessing",
         "done",
         {
-            "duration_ms": round((time.perf_counter() - t_prep0) * 1000, 1),
+            "duration_ms": prep_ms,
             "width": int(original.shape[1]),
             "height": int(original.shape[0]),
             "vision_bytes": len(vision_jpeg),
@@ -391,6 +417,9 @@ def process_receipt(
 
     structured_output: dict[str, Any] | None = None
     tampering_report: dict[str, Any] | None = None
+    ext_ms = 0.0
+    tamp_ms = 0.0
+    model_used = None
 
     def _run_extraction() -> dict[str, Any]:
         t0 = time.perf_counter()
@@ -421,21 +450,24 @@ def process_receipt(
             if fut is ext_future:
                 ext_res = fut.result()
                 structured_output = ext_res["parsed"]
+                ext_ms = ext_res["duration_ms"]
+                model_used = ext_res["model"]
                 _emit(
                     "extracting",
                     "done",
                     {
-                        "duration_ms": ext_res["duration_ms"],
-                        "model": ext_res["model"],
+                        "duration_ms": ext_ms,
+                        "model": model_used,
                     },
                 )
             else:
                 tamp_res = fut.result()
                 tampering_report = tamp_res["report"]
+                tamp_ms = tamp_res["duration_ms"]
                 _emit(
                     "tampering",
                     "done",
-                    {"duration_ms": tamp_res["duration_ms"]},
+                    {"duration_ms": tamp_ms},
                 )
 
     assert structured_output is not None and tampering_report is not None
@@ -445,6 +477,12 @@ def process_receipt(
         "is_pdf": is_pdf,
         "image_width": int(original.shape[1]),
         "image_height": int(original.shape[0]),
+    }
+    structured_output["_stage_timings"] = {
+        "preprocess_ms": prep_ms,
+        "extract_ms": ext_ms,
+        "tampering_ms": tamp_ms,
+        "model_used": model_used,
     }
 
     return structured_output
