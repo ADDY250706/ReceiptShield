@@ -139,12 +139,19 @@ export default function FlaggedPage() {
 
       const reasonsList =
         decisionInfo.decisionReasons.length > 0
-          ? decisionInfo.decisionReasons.map((r) => ({
-              text: r.reason,
-              points: r.points,
-              key: r.key,
-              tooltip: getFlagReasonDisplay(r.reason, { tamperingStatus }).tooltip,
-            }))
+          ? decisionInfo.decisionReasons.map((r) => {
+              const disp = getFlagReasonDisplay(r.reason, {
+                tamperingStatus,
+                reasonKey: r.key,
+                deletedAt: r.deleted_at,
+              });
+              return {
+                text: disp.text,
+                points: r.points,
+                key: r.key,
+                tooltip: disp.tooltip,
+              };
+            })
           : (Array.isArray(row.risk?.reasons) ? row.risk.reasons : []).map((txt) =>
               getFlagReasonDisplay(txt, {
                 tamperingStatus,

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { Link, useNavigate, useParams } from 'react-router-dom';
 import {
   AlertTriangle,
@@ -9,6 +9,7 @@ import {
   Download,
   HelpCircle,
   Loader2,
+  MoreVertical,
   RotateCcw,
   ShieldAlert,
   Trash2,
@@ -45,8 +46,10 @@ import {
 import { formatReviewedDateShort } from '../utils/formatDate';
 import {
   DUPLICATE_UNAVAILABLE_MESSAGE,
+  formatShortReceiptId,
   formatUploadTimestamp,
   getDisplayReceiptSummary,
+  getUnifiedDuplicateView,
   isMissingDuplicateEndpointError,
   normalizeDuplicateInfo,
 } from '../utils/duplicateHelpers';
@@ -57,7 +60,6 @@ import {
   getCheckStatusBadge,
   getFlagReasonDisplay,
   getLowConfidenceFields,
-  getOverallDuplicateStatus,
   isMissingDecisionEndpointError,
   normalizeIntegritySignals,
 } from '../utils/statusMappings';
@@ -99,36 +101,63 @@ const AUDIT_ACTION_LABELS = {
   PURGED: 'Purged after retention',
 };
 
-function DuplicateRow({ label, entry, historyEntry = null }) {
-  const effectiveEntry =
-    entry?.status !== 'MATCH' && historyEntry?.status === 'MATCH' ? historyEntry : entry;
-  const badge =
-    entry?.status !== 'MATCH' && historyEntry?.status === 'MATCH'
-      ? { label: 'Previously uploaded', tone: 'amber' }
-      : getCheckStatusBadge(effectiveEntry?.status || 'NOT_CHECKED');
-  const matchedId = entry?.matched_receipt_id;
+function DuplicateRow({ row, onRestoreDeletedMatch, restoringMatchId = null }) {
+  const {
+    label,
+    badge,
+    matchedId,
+    shortId,
+    matchedReceiptDeleted,
+    permanentlyDeleted,
+    detailText,
+  } = row;
 
   return (
     <div className="py-3.5 flex items-center justify-between gap-3 flex-wrap">
       <div className="min-w-0">
         <p className="text-[14px] font-medium text-ink">{label}</p>
-        {matchedId && (
+        {detailText && (
+          <p className="mt-0.5 text-[13px] text-muted">{detailText}</p>
+        )}
+        {matchedId && permanentlyDeleted && (
+          <p className="mt-0.5 text-[13px] text-muted">
+            Matched receipt: permanently deleted ({shortId || formatShortReceiptId(matchedId)})
+          </p>
+        )}
+        {matchedId && matchedReceiptDeleted && !permanentlyDeleted && (
+          <div className="mt-0.5 flex items-center gap-2 flex-wrap text-[13px] text-muted">
+            <span>
+              Matched receipt:{' '}
+              <Link
+                to={`/receipts/${matchedId}`}
+                className="font-semibold text-primary dark:text-active-nav-text hover:underline"
+              >
+                {shortId || formatShortReceiptId(matchedId)}
+              </Link>{' '}
+              (in Recently deleted)
+            </span>
+            {onRestoreDeletedMatch && (
+              <button
+                type="button"
+                disabled={restoringMatchId === matchedId}
+                onClick={() => onRestoreDeletedMatch(matchedId)}
+                className="inline-flex items-center gap-1 rounded-[8px] border border-line bg-card px-2 py-0.5 text-[12px] font-semibold text-ink hover:bg-soft disabled:opacity-50"
+              >
+                <RotateCcw className="h-3 w-3" aria-hidden="true" />
+                Restore
+              </button>
+            )}
+          </div>
+        )}
+        {matchedId && !permanentlyDeleted && !matchedReceiptDeleted && (
           <p className="mt-0.5 text-[13px] text-muted">
             Matched receipt:{' '}
             <Link
               to={`/receipts/${matchedId}`}
               className="font-semibold text-primary dark:text-active-nav-text hover:underline"
             >
-              {matchedId}
+              {shortId || formatShortReceiptId(matchedId)}
             </Link>
-          </p>
-        )}
-        {!matchedId && entry?.status !== 'MATCH' && historyEntry?.status === 'MATCH' && (
-          <p className="mt-0.5 text-[13px] text-muted">{historyEntry.message}</p>
-        )}
-        {!matchedId && entry?.permanently_deleted && entry?.status in { MATCH: 1, POTENTIAL_MATCH: 1 } && (
-          <p className="mt-0.5 text-[13px] text-muted">
-            Earlier visually similar receipt was permanently deleted.
           </p>
         )}
       </div>
@@ -175,6 +204,26 @@ export default function ResultPage() {
   const [restoringReceipt, setRestoringReceipt] = useState(false);
   const [restoringMatchId, setRestoringMatchId] = useState(null);
   const [auditHistory, setAuditHistory] = useState([]);
+  const [moreActionsOpen, setMoreActionsOpen] = useState(false);
+  const moreActionsRef = useRef(null);
+
+  useEffect(() => {
+    if (!moreActionsOpen) return undefined;
+    const onDocClick = (e) => {
+      if (moreActionsRef.current && !moreActionsRef.current.contains(e.target)) {
+        setMoreActionsOpen(false);
+      }
+    };
+    const onKeyDown = (e) => {
+      if (e.key === 'Escape') setMoreActionsOpen(false);
+    };
+    document.addEventListener('mousedown', onDocClick);
+    document.addEventListener('keydown', onKeyDown);
+    return () => {
+      document.removeEventListener('mousedown', onDocClick);
+      document.removeEventListener('keydown', onKeyDown);
+    };
+  }, [moreActionsOpen]);
 
   const loadReceipt = useCallback(async () => {
     setLoading(true);
@@ -196,7 +245,13 @@ export default function ResultPage() {
       // Best-effort fetch of matched receipt summaries when backend omits embedded summary fields
       const baseDup = normalizeDuplicateInfo(res);
       const idsNeedingSummary = baseDup.matches
-        .filter((m) => !m.summary?.merchant && m.matched_receipt_id && m.matched_receipt_id !== id)
+        .filter(
+          (m) =>
+            !m.permanentlyDeleted &&
+            !m.summary?.merchant &&
+            m.matched_receipt_id &&
+            m.matched_receipt_id !== id
+        )
         .map((m) => m.matched_receipt_id);
       if (idsNeedingSummary.length > 0) {
         Promise.allSettled(idsNeedingSummary.map((mid) => getReceipt(mid))).then((results) => {
@@ -553,8 +608,8 @@ export default function ResultPage() {
     formatMoney(val, activeCurrency, { printedSymbol: currencySymbol });
   const items = Array.isArray(receipt.items) ? receipt.items : [];
   const verification = data.verification || {};
-  const duplicate = verification.duplicate || {};
-  const duplicateInfo = normalizeDuplicateInfo(data, matchedReceiptsMap);
+  const dupView = getUnifiedDuplicateView(data, matchedReceiptsMap);
+  const duplicateInfo = dupView.dupInfo;
   const currentSummary = getDisplayReceiptSummary(data);
   const decisionInfo = extractReceiptDecision(data);
   const approveBlockedByDuplicate = duplicateInfo.isUnresolved;
@@ -583,19 +638,7 @@ export default function ResultPage() {
   const isDeleted = Boolean(data.deleted_at);
   const daysLeft = data.days_left ?? 0;
 
-  const dupStatus = getOverallDuplicateStatus(duplicate);
-  const duplicateExplanation =
-    dupStatus === 'MATCH'
-      ? 'Matching receipt already exists in your records.'
-      : duplicateInfo.exactFileHistory?.message
-      ? duplicateInfo.exactFileHistory.message
-      : duplicateInfo.visualDeletedNote
-      ? 'Visually similar receipt detected (earlier receipt was permanently deleted).'
-      : dupStatus === 'POTENTIAL_MATCH'
-      ? 'Visually similar receipt found; confirm before approving.'
-      : dupStatus === 'PASS' || dupStatus === 'CLEAR'
-      ? 'No matching prior submissions detected.'
-      : 'Duplicate comparison did not run.';
+  const duplicateExplanation = dupView.checklistExplanation;
 
   const requiredMissing = verification.required_fields?.missing_fields || [];
   const requiredExplanation =
@@ -649,7 +692,7 @@ export default function ResultPage() {
     },
     {
       label: 'Duplicate check',
-      badge: getCheckStatusBadge(dupStatus),
+      badge: dupView.checklistBadge,
       explanation: duplicateExplanation,
     },
     {
@@ -674,16 +717,22 @@ export default function ResultPage() {
   const lowConfidenceFields = getLowConfidenceFields(receipt);
   const checklistAllPassed =
     checks.every((c) => c.badge.tone === 'green') &&
-    duplicate.exact_file?.status !== 'MATCH' &&
-    duplicate.transaction?.status !== 'MATCH';
+    !dupView.hasAnyMatch;
   const decisionReasonItems =
     decisionInfo.decisionReasons.length > 0
-      ? decisionInfo.decisionReasons.map((r) => ({
-          key: r.key,
-          text: r.reason,
-          points: r.points,
-          tooltip: getFlagReasonDisplay(r.reason, { tamperingStatus: tampering.status }).tooltip,
-        }))
+      ? decisionInfo.decisionReasons.map((r) => {
+          const disp = getFlagReasonDisplay(r.reason, {
+            tamperingStatus: tampering.status,
+            reasonKey: r.key,
+            deletedAt: r.deleted_at,
+          });
+          return {
+            key: r.key,
+            text: disp.text,
+            points: r.points,
+            tooltip: disp.tooltip,
+          };
+        })
       : Array.isArray(risk.reasons)
       ? risk.reasons.map((r) =>
           getFlagReasonDisplay(r, { tamperingStatus: tampering.status, breakdown: risk.breakdown })
@@ -843,15 +892,39 @@ export default function ResultPage() {
         {downloading ? 'Preparing report...' : 'Download report'}
       </button>
 
-      <button
-        type="button"
-        disabled={deleting}
-        onClick={() => setDeleteConfirmOpen(true)}
-        className="inline-flex items-center gap-1.5 rounded-[12px] border border-[var(--danger-border)] bg-card text-[var(--danger-text)] hover:bg-[var(--danger-bg)] disabled:opacity-50 px-3.5 py-2 text-[13px] font-semibold shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary"
-      >
-        <Trash2 className="h-4 w-4" aria-hidden="true" />
-        Delete
-      </button>
+      <div ref={moreActionsRef} className="relative shrink-0">
+        <button
+          type="button"
+          aria-label="More actions"
+          aria-expanded={moreActionsOpen}
+          aria-haspopup="menu"
+          onClick={() => setMoreActionsOpen((v) => !v)}
+          className="h-10 w-10 rounded-[12px] border border-line bg-card text-muted hover:text-ink hover:bg-soft inline-flex items-center justify-center transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary"
+        >
+          <MoreVertical className="h-4 w-4" aria-hidden="true" />
+        </button>
+        {moreActionsOpen && (
+          <div
+            role="menu"
+            aria-label="More receipt actions"
+            className="absolute right-0 mt-1.5 w-44 rounded-[12px] border border-line bg-card shadow-lg p-1 z-30"
+          >
+            <button
+              type="button"
+              role="menuitem"
+              disabled={deleting}
+              onClick={() => {
+                setMoreActionsOpen(false);
+                setDeleteConfirmOpen(true);
+              }}
+              className="w-full flex items-center gap-2 rounded-[8px] px-3 py-2 text-[13px] font-semibold text-[var(--danger-text)] hover:bg-[var(--danger-bg)] disabled:opacity-50 text-left"
+            >
+              <Trash2 className="h-4 w-4" aria-hidden="true" />
+              Delete
+            </button>
+          </div>
+        )}
+      </div>
     </div>
   );
 
@@ -1301,11 +1374,14 @@ export default function ResultPage() {
               duplicateInfo.isConfirmedDuplicate ||
               duplicateInfo.isNotDuplicate ? (
                 <div className="mt-4">
-                  <DuplicateCompareCard
+                    <DuplicateCompareCard
                     currentSummary={currentSummary}
                     duplicateInfo={duplicateInfo}
                     actionLoading={dupActionLoading}
                     actionError={dupActionError}
+                    hideUndo={
+                      duplicateInfo.isConfirmedDuplicate && decisionInfo.decisionSource === 'system'
+                    }
                     onOpenConfirmDuplicate={(match) => {
                       setDupModalError('');
                       setDupModalState({ open: true, mode: 'confirm_duplicate', match });
@@ -1318,19 +1394,6 @@ export default function ResultPage() {
                     onRestoreDeletedMatch={handleRestoreDeletedMatch}
                     restoringMatchId={restoringMatchId}
                   />
-                </div>
-              ) : duplicateInfo.exactFileHistory || duplicateInfo.visualDeletedNote ? (
-                <div className="mt-4 rounded-[12px] border border-[var(--dot-amber)]/40 bg-[var(--warning-bg)]/60 p-4 space-y-1.5">
-                  {duplicateInfo.exactFileHistory?.message && (
-                    <p className="text-[13px] font-medium text-[var(--warning-text)]">
-                      {duplicateInfo.exactFileHistory.message}
-                    </p>
-                  )}
-                  {duplicateInfo.visualDeletedNote && (
-                    <p className="text-[13px] font-medium text-[var(--warning-text)]">
-                      Visually similar receipt detected (earlier receipt was permanently deleted).
-                    </p>
-                  )}
                 </div>
               ) : (
                 <p className="mt-3 text-[14px] text-muted">
@@ -1345,13 +1408,14 @@ export default function ResultPage() {
                 Duplicate checks
               </h2>
               <div className="mt-3 divide-y divide-line">
-                <DuplicateRow
-                  label="Exact file"
-                  entry={duplicate.exact_file}
-                  historyEntry={duplicate.exact_file_history}
-                />
-                <DuplicateRow label="Visually similar" entry={duplicate.visual_similarity} />
-                <DuplicateRow label="Same transaction" entry={duplicate.transaction} />
+                {dupView.breakdownRows.map((row) => (
+                  <DuplicateRow
+                    key={row.key}
+                    row={row}
+                    onRestoreDeletedMatch={handleRestoreDeletedMatch}
+                    restoringMatchId={restoringMatchId}
+                  />
+                ))}
               </div>
             </section>
 

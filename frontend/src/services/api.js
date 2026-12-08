@@ -882,6 +882,24 @@ export async function permanentDeleteReceipt(receiptId) {
   return response.json().catch(() => null);
 }
 
+export async function bulkRestoreReceipts(ids) {
+  const payload = await requestJson('/api/receipts/bulk-restore', {
+    method: 'POST',
+    body: JSON.stringify({ ids }),
+  });
+  clearReceiptCache();
+  return payload;
+}
+
+export async function bulkPermanentDeleteReceipts(ids) {
+  const payload = await requestJson('/api/receipts/bulk-permanent-delete', {
+    method: 'POST',
+    body: JSON.stringify({ ids }),
+  });
+  clearReceiptCache();
+  return payload;
+}
+
 export async function getAuditLogs({
   page = 1,
   pageSize = 25,

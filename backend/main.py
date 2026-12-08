@@ -84,6 +84,7 @@ from backend.storage import (
 from backend.decision_engine import evaluate_system_decision
 from backend.models import (
     BulkDecisionRequest,
+    BulkReceiptIdsRequest,
     CurrencyConfirmRequest,
     DuplicateDecisionRequest,
     ManualDecisionRequest,
@@ -1089,6 +1090,134 @@ async def bulk_decide_receipts(
     }
 
 
+def _dedupe_receipt_ids(raw_ids: list[str]) -> list[str]:
+    seen_ids: list[str] = []
+    for raw_id in raw_ids:
+        rid = str(raw_id or "").strip()
+        if rid and rid not in seen_ids:
+            seen_ids.append(rid)
+    return seen_ids
+
+
+@api_router.post("/receipts/bulk-restore")
+async def bulk_restore_deleted_receipts(
+    body: BulkReceiptIdsRequest,
+    user: dict = Depends(get_current_user),
+):
+    seen_ids = _dedupe_receipt_ids(body.ids)
+    results = []
+    succeeded = 0
+    failed = 0
+
+    for rid in seen_ids:
+        record = get_receipt_by_id(rid)
+        if record is None:
+            failed += 1
+            results.append({"receipt_id": rid, "status": "failed", "detail": "Receipt not found."})
+            continue
+        owner_uid = record.get("owner_uid") or record.get("user_id")
+        if owner_uid != user["uid"]:
+            failed += 1
+            results.append({"receipt_id": rid, "status": "failed", "detail": "Permission denied."})
+            continue
+        if record.get("deleted_at") is None:
+            failed += 1
+            results.append({
+                "receipt_id": rid,
+                "status": "failed",
+                "detail": "Receipt is not in Recently deleted.",
+            })
+            continue
+        try:
+            restored = restore_receipt(rid, user["uid"])
+            if restored is None:
+                failed += 1
+                results.append({"receipt_id": rid, "status": "failed", "detail": "Receipt not found."})
+                continue
+            succeeded += 1
+            results.append({"receipt_id": rid, "status": "restored"})
+        except Exception:
+            logger.exception("Bulk restore failed for receipt_id=%s", rid)
+            failed += 1
+            results.append({
+                "receipt_id": rid,
+                "status": "failed",
+                "detail": "Could not restore receipt.",
+            })
+
+    return {
+        "total": len(seen_ids),
+        "succeeded": succeeded,
+        "failed": failed,
+        "results": results,
+    }
+
+
+@api_router.post("/receipts/bulk-permanent-delete")
+async def bulk_permanent_delete_receipts(
+    body: BulkReceiptIdsRequest,
+    user: dict = Depends(get_current_user),
+):
+    seen_ids = _dedupe_receipt_ids(body.ids)
+    results = []
+    succeeded = 0
+    failed = 0
+
+    for rid in seen_ids:
+        record = get_receipt_by_id(rid)
+        if record is None:
+            failed += 1
+            results.append({"receipt_id": rid, "status": "failed", "detail": "Receipt not found."})
+            continue
+        owner_uid = record.get("owner_uid") or record.get("user_id")
+        if owner_uid != user["uid"]:
+            failed += 1
+            results.append({"receipt_id": rid, "status": "failed", "detail": "Permission denied."})
+            continue
+        if record.get("deleted_at") is None:
+            failed += 1
+            results.append({
+                "receipt_id": rid,
+                "status": "failed",
+                "detail": "Only receipts already in Recently deleted can be permanently deleted.",
+            })
+            continue
+        try:
+            res = permanent_delete_receipt(rid, user["uid"])
+            if res is None or res.get("not_in_trash"):
+                failed += 1
+                results.append({
+                    "receipt_id": rid,
+                    "status": "failed",
+                    "detail": "Receipt not found in Recently deleted.",
+                })
+                continue
+            succeeded += 1
+            results.append({"receipt_id": rid, "status": "deleted"})
+        except StorageUnavailableError:
+            failed += 1
+            results.append({
+                "receipt_id": rid,
+                "status": "failed",
+                "detail": "Could not remove file from Supabase Storage; receipt kept in Recently deleted.",
+            })
+        except Exception:
+            logger.exception("Bulk permanent delete failed for receipt_id=%s", rid)
+            failed += 1
+            results.append({
+                "receipt_id": rid,
+                "status": "failed",
+                "detail": "Could not permanently delete receipt.",
+            })
+
+    return {
+        "total": len(seen_ids),
+        "succeeded": succeeded,
+        "failed": failed,
+        "results": results,
+    }
+
+
 @api_router.get("/dashboard/stats")
 async def dashboard_stats(user: dict = Depends(get_current_user)):
     return get_dashboard_stats(user["uid"])
@@ -1338,8 +1467,10 @@ async def resolve_receipt_duplicate(
             )
         orig_record = get_receipt_by_id(body.original_id)
         if orig_record is None:
-            raise HTTPException(status_code=404, detail="Original receipt not found.")
-        if orig_record.get("user_id") != user["uid"]:
+            hist_match = list_audit_logs(user["uid"], receipt_id=body.original_id, page_size=1).get("items") or []
+            if not hist_match:
+                raise HTTPException(status_code=404, detail="Original receipt not found.")
+        elif (orig_record.get("owner_uid") or orig_record.get("user_id")) != user["uid"]:
             raise HTTPException(
                 status_code=403,
                 detail="You do not have permission to link that original receipt.",

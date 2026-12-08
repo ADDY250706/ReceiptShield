@@ -547,7 +547,7 @@ def find_purged_audit_history(
             if sha256:
                 cur.execute(
                     """
-                    SELECT a.receipt_id, a.action, a.created_at, a.merchant_name
+                    SELECT a.receipt_id, a.action, a.created_at, a.merchant_name, a.amount, a.currency
                     FROM audit_log a
                     LEFT JOIN receipts r ON r.receipt_id = a.receipt_id
                     WHERE a.owner_uid = %s
@@ -567,6 +567,8 @@ def find_purged_audit_history(
                         "action": row["action"],
                         "deleted_at": _format_utc_z(row.get("created_at")),
                         "merchant_name": row.get("merchant_name"),
+                        "amount": row.get("amount"),
+                        "currency": row.get("currency"),
                     }
 
             if visual_dhash:
@@ -981,24 +983,35 @@ def get_dismissed_match_ids(
             return {row["matched_receipt_id"] for row in cur.fetchall()}
 
 
-def _format_match_summary_from_row(row: dict | None, matched_id: str) -> tuple[dict, str | None, bool]:
+def _format_match_summary_from_row(
+    row: dict | None,
+    matched_id: str,
+    *,
+    fallback_entry: dict | None = None,
+    audit_row: dict | None = None,
+) -> tuple[dict, str | None, bool, bool]:
     if row is None:
+        fb = fallback_entry if isinstance(fallback_entry, dict) else {}
+        aud = audit_row if isinstance(audit_row, dict) else {}
+        perm_deleted_at = _format_utc_z(aud.get("created_at")) or fb.get("deleted_at")
         return (
             {
-                "merchant": None,
+                "merchant": aud.get("merchant_name") or fb.get("merchant_name"),
                 "date": None,
-                "total": None,
-                "currency": None,
+                "total": aud.get("amount") if aud.get("amount") is not None else fb.get("amount"),
+                "currency": aud.get("currency") or fb.get("currency"),
                 "currency_symbol": None,
                 "invoice_number": None,
                 "uploaded_at": None,
                 "deleted": False,
-                "deleted_at": None,
+                "permanently_deleted": True,
+                "deleted_at": perm_deleted_at,
                 "days_left": None,
                 "image_url": None,
             },
-            None,
+            perm_deleted_at,
             False,
+            True,
         )
 
     rec_dict = dict(row)
@@ -1027,12 +1040,14 @@ def _format_match_summary_from_row(row: dict | None, matched_id: str) -> tuple[d
             "invoice_number": rec_dict.get("receipt_number") or rec_block.get("invoice_number"),
             "uploaded_at": uploaded_str,
             "deleted": is_deleted,
+            "permanently_deleted": False,
             "deleted_at": _format_utc_z(rec_dict.get("deleted_at")) if is_deleted else None,
             "days_left": _compute_days_left(rec_dict.get("purge_after")) if is_deleted else None,
             "image_url": None if (is_deleted or file_missing) else f"/api/receipts/{matched_id}/file",
         },
         uploaded_str,
         is_deleted,
+        False,
     )
 
 
@@ -1041,9 +1056,12 @@ def _fetch_match_summary(
     matched_id: str,
     user_id: str,
     rows_by_id: dict[str, dict] | None = None,
-) -> tuple[dict, str | None, bool]:
+    fallback_entry: dict | None = None,
+) -> tuple[dict, str | None, bool, bool]:
     if rows_by_id is not None and matched_id in rows_by_id:
-        return _format_match_summary_from_row(rows_by_id[matched_id], matched_id)
+        return _format_match_summary_from_row(
+            rows_by_id[matched_id], matched_id, fallback_entry=fallback_entry
+        )
 
     with connection.cursor() as cur:
         cur.execute(
@@ -1057,8 +1075,28 @@ def _fetch_match_summary(
             (matched_id, user_id),
         )
         row = cur.fetchone()
+        audit_row = None
+        if row is None and not (
+            isinstance(fallback_entry, dict)
+            and fallback_entry.get("deleted_at")
+            and fallback_entry.get("merchant_name")
+        ):
+            cur.execute(
+                """
+                SELECT merchant_name, amount, currency, created_at
+                FROM audit_log
+                WHERE receipt_id = %s AND owner_uid = %s
+                  AND action IN ('PERMANENTLY_DELETED', 'PURGED')
+                ORDER BY created_at DESC, id DESC
+                LIMIT 1
+                """,
+                (matched_id, user_id),
+            )
+            audit_row = cur.fetchone()
 
-    return _format_match_summary_from_row(row, matched_id)
+    return _format_match_summary_from_row(
+        row, matched_id, fallback_entry=fallback_entry, audit_row=audit_row
+    )
 
 
 def _normalize_similarity(raw_similarity, match_type: str) -> float:
@@ -1098,6 +1136,7 @@ def _build_duplicate_contract(
     if decision != "not_duplicate":
         for match_type, key in (
             ("exact_file", "exact_file"),
+            ("exact_file", "exact_file_history"),
             ("same_transaction", "transaction"),
             ("visual", "visual_similarity"),
         ):
@@ -1106,9 +1145,6 @@ def _build_duplicate_contract(
                 continue
             if entry.get("status") not in {"MATCH", "POTENTIAL_MATCH"}:
                 continue
-            if entry.get("permanently_deleted"):
-                # Purged/permanently deleted matches are history-only signals (not live/trashed duplicates).
-                continue
             matched_id = entry.get("matched_receipt_id")
             if not matched_id or matched_id in dismissed_ids:
                 continue
@@ -1116,6 +1152,7 @@ def _build_duplicate_contract(
                 "matched_receipt_id": matched_id,
                 "match_type": match_type,
                 "similarity": _normalize_similarity(entry.get("similarity"), match_type),
+                "fallback_entry": entry,
             })
 
         if decision == "duplicate" and original_id:
@@ -1124,6 +1161,7 @@ def _build_duplicate_contract(
                     "matched_receipt_id": original_id,
                     "match_type": "exact_file",
                     "similarity": 1.0,
+                    "fallback_entry": ver_dup.get("exact_file") or ver_dup.get("exact_file_history"),
                 })
 
     matches = []
@@ -1134,12 +1172,19 @@ def _build_duplicate_contract(
         if (m_id, m_type) in seen_pairs:
             continue
         seen_pairs.add((m_id, m_type))
-        summary, created_at, is_deleted = _fetch_match_summary(
-            connection, m_id, user_id, rows_by_id=rows_by_id
+        fb_entry = cand.get("fallback_entry")
+        summary, created_at, is_deleted, is_perm_deleted = _fetch_match_summary(
+            connection,
+            m_id,
+            user_id,
+            rows_by_id=rows_by_id,
+            fallback_entry=fb_entry,
         )
         matches.append({
             "matched_receipt_id": m_id,
             "matched_receipt_deleted": is_deleted,
+            "permanently_deleted": is_perm_deleted,
+            "deleted_at": summary.get("deleted_at"),
             "match_type": m_type,
             "similarity": cand["similarity"],
             "matched_at": created_at,
@@ -1952,6 +1997,7 @@ _NON_FLAG_REASON_KEYS = {"clean_pass", "shadow_mode"}
 
 _FLAG_REASON_LABELS = {
     "exact_duplicate": "Exact duplicate file",
+    "PREVIOUSLY_DELETED_DUPLICATE": "Previously deleted duplicate",
     "duplicate_of": "Confirmed duplicate",
     "transaction_duplicate": "Duplicate transaction",
     "same_transaction_duplicate": "Duplicate transaction",
@@ -2025,7 +2071,7 @@ def _extract_item_flag_reasons(item: dict) -> list[dict]:
         })
 
     if dup_status == "unresolved" and not any(
-        e["reason_key"] in {"exact_duplicate", "transaction_duplicate", "visual_duplicate"}
+        e["reason_key"] in {"exact_duplicate", "PREVIOUSLY_DELETED_DUPLICATE", "transaction_duplicate", "visual_duplicate"}
         for e in entries
     ):
         entries.append({

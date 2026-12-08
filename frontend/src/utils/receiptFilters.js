@@ -1,3 +1,5 @@
+import { formatReasonText } from './duplicateHelpers.js';
+
 const SAVED_VIEWS_KEY = 'receiptshield_saved_views_v1';
 
 const NON_FLAG_REASON_KEYS = new Set(['clean_pass', 'shadow_mode']);
@@ -133,7 +135,7 @@ export function extractRowFlags(item) {
     seen.add(key);
     reasons.push({
       key,
-      reason: r.reason || key.replace(/_/g, ' '),
+      reason: formatReasonText(r) || key.replace(/_/g, ' '),
       points: Number(r.points || 0),
     });
   }

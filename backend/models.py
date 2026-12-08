@@ -28,6 +28,8 @@ class DecisionReasonItem(BaseModel):
     key: str
     reason: str
     points: int = 0
+    deleted_at: str | None = None
+    matched_receipt_id: str | None = None
 
 
 class TaxBreakdownItem(BaseModel):
@@ -201,6 +203,10 @@ class BulkDecisionRequest(BaseModel):
     ids: list[str] = Field(..., min_length=1, max_length=200)
     decision: Literal["approved", "rejected", "needs_review"]
     note: str | None = Field(default=None, max_length=500)
+
+
+class BulkReceiptIdsRequest(BaseModel):
+    ids: list[str] = Field(..., min_length=1, max_length=100)
 
 
 class CurrencyConfirmRequest(BaseModel):

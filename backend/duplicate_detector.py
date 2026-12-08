@@ -412,10 +412,21 @@ def detect_file_duplicates(
             ex = purged["exact"]
             ts_label = format_deleted_timestamp_label(ex.get("deleted_at"))
             msg = (
-                f"This exact file was uploaded before and permanently deleted on {ts_label}."
+                f"Rejected: this exact file was uploaded before and permanently deleted on {ts_label}."
                 if ts_label
-                else "This exact file was uploaded before and permanently deleted."
+                else "Rejected: this exact file was uploaded before and permanently deleted."
             )
+            exact = {
+                "status": "MATCH",
+                "matched_receipt_id": ex["receipt_id"],
+                "matched_receipt_deleted": False,
+                "permanently_deleted": True,
+                "deleted_at": ex.get("deleted_at"),
+                "action": ex.get("action"),
+                "merchant_name": ex.get("merchant_name"),
+                "amount": ex.get("amount"),
+                "currency": ex.get("currency"),
+            }
             exact_history = {
                 "status": "MATCH",
                 "matched_receipt_id": ex["receipt_id"],
