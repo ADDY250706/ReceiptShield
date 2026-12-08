@@ -1,0 +1,41 @@
+{
+  "merchant_name": "GARAM DHARAM",
+  "receipt_number": "GD-010716",
+  "date": "2026-12-03",
+  "currency": "INR",
+  "currency_symbol": "₹",
+  "currency_confidence": 0.98,
+  "raw_text": "GARAM DHARAM DHABA TEKKA\nConnaught Place, New Delhi\nGSTIN 07AAACG1234F1Z5\nBill No: GD-010716\nDate: 2026-12-03\nDal Makhani ₹550.00\nGarlic Naan ₹450.00\nSubtotal ₹1,000.00\nDiscount -₹100.00\nCGST 2.5% ₹22.50\nSGST 2.5% ₹22.50\nGrand Total ₹945.00",
+  "subtotal": 1000.0,
+  "discount": 100.0,
+  "tax_rate": 5.0,
+  "tax": 45.0,
+  "tax_breakdown": [
+    {"name": "CGST", "rate": 2.5, "amount": 22.5},
+    {"name": "SGST", "rate": 2.5, "amount": 22.5}
+  ],
+  "additional_charges": 0.0,
+  "round_off": 0.0,
+  "total": 945.0,
+  "items": [
+    {"name": "Dal Makhani", "quantity": 1, "unit_price": 550.0, "amount": 550.0},
+    {"name": "Garlic Naan", "quantity": 5, "unit_price": 90.0, "amount": 450.0}
+  ],
+  "confidence": {
+    "merchant_name": 0.98,
+    "receipt_number": 0.97,
+    "date": 0.98,
+    "currency": 0.98,
+    "subtotal": 0.98,
+    "tax": 0.97,
+    "total": 0.99
+  },
+  "tampering_analysis": {
+    "status": "NO_VISUAL_ANOMALY_DETECTED",
+    "composite_anomaly_score": 0.03,
+    "indicators": {},
+    "suspicious_regions": [],
+    "analyzed_width": 800,
+    "analyzed_height": 1200
+  }
+}
